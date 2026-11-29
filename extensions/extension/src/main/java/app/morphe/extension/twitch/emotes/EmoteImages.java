@@ -44,6 +44,10 @@ final class EmoteImages {
         requests.cancel();
     }
 
+    synchronized void clearMemory() {
+        memory.evictAll();
+    }
+
     synchronized void retainRequests(java.util.Set<String> visible) {
         requests.retain(visible);
     }

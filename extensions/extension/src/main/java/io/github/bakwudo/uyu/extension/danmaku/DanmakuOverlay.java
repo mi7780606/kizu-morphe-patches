@@ -376,7 +376,16 @@ final class DanmakuOverlay {
         boolean settingsVisible = visible && quickSettingsEnabled;
         if (!settingsVisible) quickSettings.dismiss();
 
-        if (!controlsShown) {
+        if (isMiniPlayer()) {
+            button.setVisibility(View.GONE);
+            settingsButton.setVisibility(View.GONE);
+            chatButton.setVisibility(View.GONE);
+            betButton.setVisibility(View.GONE);
+            multiButton.setVisibility(View.GONE);
+            return false;
+        }
+
+        if (!controlsShown || controlsAlpha <= 0.05f) {
             button.setVisibility(View.INVISIBLE);
             settingsButton.setVisibility(View.INVISIBLE);
             chatButton.setVisibility(View.INVISIBLE);

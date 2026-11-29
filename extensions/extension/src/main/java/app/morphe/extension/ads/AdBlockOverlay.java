@@ -60,6 +60,7 @@ final class AdBlockOverlay {
     private long startTime;
     private long endTime;
     private long lastDisplayedSeconds = -2L;
+    private boolean detachedFromWindow;
     private View view;
     private TextView remaining;
     private View progressFill;
@@ -88,6 +89,7 @@ final class AdBlockOverlay {
             float extendSec = adSeconds > 0 ? adSeconds : (adBreakSeconds > 0 ? adBreakSeconds : 15f);
             adBreak.endTime = Math.max(adBreak.endTime, now + (long) (extendSec * 1000));
         }
+        adBreak.detachedFromWindow = false;
         if (renderView != null) {
             adBreak.lastRenderView = new WeakReference<>(renderView);
         }
@@ -104,12 +106,19 @@ final class AdBlockOverlay {
      * alive across long multi-ad pods.
      */
     static void onAdQuartile(View renderView, Object player) {
+        if (renderView != null && !renderView.isAttachedToWindow()) {
+            return;
+        }
         long now = SystemClock.uptimeMillis();
         AdBlockOverlay adBreak = breaks.get(player);
         if (adBreak == null) {
             show(renderView, player, 20f, 20f);
             return;
         }
+        if (adBreak.detachedFromWindow && renderView == null) {
+            return;
+        }
+        adBreak.detachedFromWindow = false;
         if (renderView != null) {
             adBreak.lastRenderView = new WeakReference<>(renderView);
         }
@@ -125,7 +134,20 @@ final class AdBlockOverlay {
     static void end(Object player) {
         AdBlockOverlay adBreak = breaks.remove(player);
         anyActive = !breaks.isEmpty();
-        if (adBreak != null) adBreak.finish();
+        if (adBreak != null) adBreak.finish(false);
+    }
+
+    static void endAll() {
+        if (breaks.isEmpty()) {
+            anyActive = false;
+            return;
+        }
+        java.util.ArrayList<AdBlockOverlay> snapshot = new java.util.ArrayList<>(breaks.values());
+        breaks.clear();
+        anyActive = false;
+        for (AdBlockOverlay adBreak : snapshot) {
+            if (adBreak != null) adBreak.finish(false);
+        }
     }
 
     private void cover(View renderView) {
@@ -163,8 +185,27 @@ final class AdBlockOverlay {
         layout.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View v) {}
             @Override public void onViewDetachedFromWindow(View v) {
+                detachedFromWindow = true;
                 mainHandler.removeCallbacks(tick);
-                try { AdBypassOverlayPlayer.stop(player.get()); } catch (Throwable ignored) {}
+                Object current = player.get();
+                if (current != null && breaks.get(current) == AdBlockOverlay.this) {
+                    breaks.remove(current);
+                    anyActive = !breaks.isEmpty();
+                    try { PlayerEvents.setMuted(current, false); } catch (Throwable ignored) {}
+                }
+                try { AdBypassOverlayPlayer.stopFromDetach(current); } catch (Throwable ignored) {}
+                final View detachedView = view;
+                view = null;
+                remaining = null;
+                progressFill = null;
+                if (detachedView != null) {
+                    mainHandler.post(() -> {
+                        ViewParent p = detachedView.getParent();
+                        if (p instanceof ViewGroup g && g.isAttachedToWindow()) {
+                            try { g.removeView(detachedView); } catch (Throwable ignored) {}
+                        }
+                    });
+                }
             }
         });
 
@@ -216,13 +257,14 @@ final class AdBlockOverlay {
 
     private void tick() {
         mainHandler.removeCallbacks(tick);
+        if (detachedFromWindow) return;
         long now = SystemClock.uptimeMillis();
         long left = endTime - now;
         if (left <= -END_GRACE_MILLIS) {
             Object current = player.get();
             if (current != null) breaks.remove(current);
             anyActive = !breaks.isEmpty();
-            finish();
+            finish(false);
             return;
         }
         // Retry mounting cover + bypass overlay if preroll fired before player_view_delegate attached.
@@ -258,36 +300,49 @@ final class AdBlockOverlay {
         mainHandler.postDelayed(tick, nextDelay);
     }
 
-    private void finish() {
+    private void finish(boolean fromDetach) {
         mainHandler.removeCallbacks(tick);
         Object current = player.get();
-        try { AdBypassOverlayPlayer.stop(current); } catch (Throwable ignored) {}
+        try {
+            if (fromDetach) {
+                AdBypassOverlayPlayer.stopFromDetach(current);
+            } else {
+                AdBypassOverlayPlayer.stop(current);
+            }
+        } catch (Throwable ignored) {}
         if (current != null) PlayerEvents.setMuted(current, false);
-        removeView();
+        if (!fromDetach) {
+            removeView();
+        }
         Utils.logInfo("Ad break ended");
     }
 
     private void removeView() {
         if (view == null) return;
-        ViewParent parent = view.getParent();
-        if (parent instanceof ViewGroup group) group.removeView(view);
+        View toRemove = view;
         view = null;
         remaining = null;
         progressFill = null;
+        ViewParent parent = toRemove.getParent();
+        if (parent instanceof ViewGroup group) {
+            try { group.removeView(toRemove); } catch (Throwable ignored) {}
+        }
     }
 
     private static ViewGroup findPlayerView(View renderView) {
         if (renderView != null) {
+            if (!renderView.isAttachedToWindow()) {
+                return null;
+            }
             int playerId = Utils.getResourceId(renderView.getContext(), "player_view_delegate", "id");
             for (ViewParent parent = renderView.getParent(); parent instanceof View v; parent = parent.getParent()) {
                 if (playerId != 0 && v.getId() == playerId && v instanceof FrameLayout layout) return layout;
             }
-            if (renderView.isAttachedToWindow()) {
-                ViewParent parent = renderView.getParent();
-                if (parent instanceof FrameLayout layout) return layout;
-            }
+            ViewParent parent = renderView.getParent();
+            if (parent instanceof FrameLayout layout) return layout;
+            return null;
         }
-        // Fallback for stream-start prerolls when STITCHED_AD_STARTED fires before renderView attaches.
+        // Fallback strictly when renderView is null (stream-start prerolls before surface attaches).
         android.app.Activity activity = Utils.getCurrentActivity();
         if (activity != null && activity.getWindow() != null) {
             View decor = activity.getWindow().getDecorView();

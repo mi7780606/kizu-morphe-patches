@@ -261,6 +261,17 @@ public final class BlockAdsPatch {
         }
     }
 
+    /**
+     * Immediately stops any active ad-block / ad-bypass overlays when Twitch's native player
+     * transitions to {@code STOPPED} (e.g. closing the floating mini-player with the X button).
+     */
+    public static void onNativePlayerStopped() {
+        mainHandler.post(() -> {
+            try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
+            try { AdBlockOverlay.endAll(); } catch (Throwable ignored) {}
+        });
+    }
+
     /** Returns the currently playing live channel login, or {@code null} for VODs / unknown streams. */
     static String getCurrentLiveChannelLogin() {
         if (!lastStreamIsLive) return null;

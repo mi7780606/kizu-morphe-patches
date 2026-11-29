@@ -21,7 +21,7 @@ public final class EmotePickerImages implements View.OnAttachStateChangeListener
     private static final EmotePickerImages INSTANCE = new EmotePickerImages();
     private final WeakHashMap<ImageView, String> rows = new WeakHashMap<>();
     private final WeakHashMap<ImageView, String> displayed = new WeakHashMap<>();
-    private final EmoteImages images = new EmoteImages(url -> MAIN.post(this::scan), 6, 32);
+    private final EmoteImages images = new EmoteImages(url -> MAIN.post(this::scan), 2, 8);
     private final Rect bounds = new Rect();
     private final ViewTreeObserver.OnScrollChangedListener scrollListener = () -> schedule(true);
     private final View.OnLayoutChangeListener layoutListener =
@@ -71,10 +71,15 @@ public final class EmotePickerImages implements View.OnAttachStateChangeListener
         MAIN.removeCallbacks(INSTANCE.scanRunnable);
         INSTANCE.scheduled = false;
         pause();
+        INSTANCE.images.clearMemory();
         INSTANCE.root.clear();
         INSTANCE.rows.clear();
         INSTANCE.displayed.clear();
         INSTANCE.demand.clear();
+    }
+
+    public static void trimMemory() {
+        INSTANCE.images.clearMemory();
     }
 
     private void schedule(boolean debounced) {

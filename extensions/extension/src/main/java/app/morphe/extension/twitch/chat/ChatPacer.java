@@ -59,53 +59,75 @@ public final class ChatPacer {
 
     /** 混雑時にまとめて流す間隔 */
     private static final long BUSY_CHUNK_MS = 200;
+    /** 激流・過負荷時にまとめて流す間隔と1バッチあたりの最大保持件数（古い溢れ分を捨ててUIスレッドを守る） */
+    private static final long FLOOD_CHUNK_MS = 250;
+    private static final int FLOOD_MAX_BATCH = 20;
 
     public static boolean intercept(Object adapter, List list) {
         if (bypass || broken || adapter == null || list == null || list.isEmpty()) return false;
         if (Looper.myLooper() != Looper.getMainLooper()) return false;
 
-        try {
-            if (!KizuSettings.SMOOTH_CHAT.get()) {
-                State old = STATES.get(adapter);
-                if (old != null && !old.queue.isEmpty()) flush(old);
-                ChatSmoothScroll.setSuspended(false);
-                return false;
-            }
-        } catch (Throwable ignored) {}
-
         long now = SystemClock.uptimeMillis();
         State s;
         int level;
+        boolean smoothEnabled = true;
+        try {
+            smoothEnabled = KizuSettings.SMOOTH_CHAT.get();
+        } catch (Throwable ignored) {}
+
         try {
             s = STATES.get(adapter);
             if (s == null) { s = new State(adapter); STATES.put(adapter, s); }
             if (list.size() < HISTORY_BATCH) ChatFlow.recordFromUi(list.size());
             level = ChatFlow.level();
+
+            // なめらかチャットOFFかつ通常〜混雑時は従来通りそのままTwitchへ渡す（激流・過負荷時のみUI保護ガードを作動）
+            if (!smoothEnabled && level < ChatFlow.FLOOD && !s.overload) {
+                if (!s.queue.isEmpty()) flush(s);
+                ChatSmoothScroll.setSuspended(false);
+                return false;
+            }
+
             applyLevel(s, level, now);
-            // 過去ログの一括表示と激流はそのまま Twitch に渡す
-            if (list.size() >= HISTORY_BATCH || level >= ChatFlow.FLOOD || s.overload) { flush(s); return false; }
-            if (level == ChatFlow.NORMAL) learnGap(s, now);
+            // 入室直後の過去ログ一括読み込み（激流ではない通常時）のみ即時スルー
+            if (list.size() >= HISTORY_BATCH && level < ChatFlow.FLOOD && !s.overload) {
+                flush(s);
+                return false;
+            }
+            if (level == ChatFlow.NORMAL && !s.overload) learnGap(s, now);
         } catch (Throwable t) { fail("intercept failed", t); return false; }
 
         try {
-            if (level == ChatFlow.BUSY) enqueueChunk(s, list, now);
-            else enqueue(s, list, now);
-            if (s.queue.size() > OVERLOAD_QUEUE) { enterOverload(s, now); flush(s); }
-            else { ensureTick(s, now); }
+            if (level >= ChatFlow.FLOOD || s.overload) {
+                enqueueFlood(s, list, now);
+            } else if (level == ChatFlow.BUSY) {
+                enqueueChunk(s, list, now);
+                if (s.queue.size() > OVERLOAD_QUEUE) {
+                    enterOverload(s, now);
+                    trimQueueToLatest(s, FLOOD_MAX_BATCH);
+                }
+            } else {
+                enqueue(s, list, now);
+                if (s.queue.size() > OVERLOAD_QUEUE) {
+                    enterOverload(s, now);
+                    trimQueueToLatest(s, FLOOD_MAX_BATCH);
+                }
+            }
+            ensureTick(s, now);
         } catch (Throwable t) { fail("enqueue failed", t); flush(s); }
         return true;
     }
 
     /** 流速メーターの段階に合わせる。混雑以上ではスクロール効果を止める */
     private static void applyLevel(State s, int level, long now) {
-        if (level >= ChatFlow.BUSY) {
+        if (level >= ChatFlow.BUSY || s.overload) {
             ChatSmoothScroll.setSuspended(true);
-        } else if (!s.overload) {
+        } else {
             ChatSmoothScroll.setSuspended(false);
         }
-        if (s.overload && now >= s.overloadUntil && level == ChatFlow.NORMAL) {
+        if (s.overload && now >= s.overloadUntil && level < ChatFlow.FLOOD) {
             s.overload = false; s.lateCount = 0;
-            ChatSmoothScroll.setSuspended(false);
+            if (level < ChatFlow.BUSY) ChatSmoothScroll.setSuspended(false);
             Log.i(TAG, "overload off");
         }
     }
@@ -115,6 +137,24 @@ public final class ChatPacer {
         long due = s.queue.isEmpty() ? now + BUSY_CHUNK_MS : Math.max(now, s.lastDue);
         for (int i = 0; i < list.size(); i++) s.queue.addLast(new Item(list.get(i), due));
         s.lastDue = due;
+    }
+
+    /** 激流・過負荷時: 0.25秒単位で最新 FLOOD_MAX_BATCH 件だけを残し、溢れた中間ログを間引いてUIスレッドの詰まりとOOMを防ぐ */
+    private static void enqueueFlood(State s, List list, long now) {
+        long due = s.queue.isEmpty() ? now + FLOOD_CHUNK_MS : Math.max(now, s.lastDue);
+        int size = list.size();
+        int start = Math.max(0, size - FLOOD_MAX_BATCH);
+        for (int i = start; i < size; i++) {
+            s.queue.addLast(new Item(list.get(i), due));
+        }
+        trimQueueToLatest(s, FLOOD_MAX_BATCH);
+        s.lastDue = due;
+    }
+
+    private static void trimQueueToLatest(State s, int maxItems) {
+        while (s.queue.size() > maxItems) {
+            s.queue.pollFirst();
+        }
     }
 
     private static void enterOverload(State s, long now) {
@@ -150,10 +190,18 @@ public final class ChatPacer {
         long now = SystemClock.uptimeMillis();
         try {
             if (now - s.scheduledAt > LATE_MS) {
-                if (++s.lateCount >= LATE_LIMIT) { enterOverload(s, now); flush(s); return; }
-            } else if (s.lateCount > 0) { s.lateCount--; }
+                if (++s.lateCount >= LATE_LIMIT) {
+                    enterOverload(s, now);
+                    trimQueueToLatest(s, FLOOD_MAX_BATCH);
+                }
+            } else if (s.lateCount > 0) {
+                s.lateCount--;
+            }
             ArrayList out = new ArrayList();
             while (!s.queue.isEmpty() && s.queue.peekFirst().due <= now) out.add(s.queue.pollFirst().obj);
+            if (out.size() > FLOOD_MAX_BATCH && (s.overload || ChatFlow.level() >= ChatFlow.FLOOD)) {
+                out = new ArrayList(out.subList(out.size() - FLOOD_MAX_BATCH, out.size()));
+            }
             if (!out.isEmpty()) deliver(s, out);
             ensureTick(s, now);
         } catch (Throwable t) { fail("tick failed", t); flush(s); }

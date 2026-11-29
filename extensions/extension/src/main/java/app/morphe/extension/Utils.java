@@ -3,8 +3,10 @@ package app.morphe.extension;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.Application;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.res.Configuration;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
@@ -14,6 +16,7 @@ import java.util.WeakHashMap;
 import app.morphe.extension.appearance.BottomCreateButtonHider;
 import app.morphe.extension.appearance.HiddenView;
 import app.morphe.extension.appearance.HypeTrainHider;
+import app.morphe.extension.appearance.KizuRecommended;
 import app.morphe.extension.appearance.KizuUiTweaks;
 import app.morphe.extension.channelpoints.ChannelPoints;
 import app.morphe.extension.channelpoints.PredictionBetter;
@@ -21,6 +24,9 @@ import app.morphe.extension.multistream.MultiStreamManager;
 import app.morphe.extension.player.NetworkQualityManager;
 import app.morphe.extension.settings.SettingsUi;
 import app.morphe.extension.settings.TwitchUi;
+import app.morphe.extension.twitch.chat.ChatHistory;
+import app.morphe.extension.twitch.chat.DeletedMessagesSupport;
+import app.morphe.extension.twitch.emotes.EmotePickerImages;
 import app.morphe.extension.twitch.emotes.EmoteSupport;
 import io.github.bakwudo.uyu.extension.danmaku.LandscapeChatPatch;
 import io.github.bakwudo.uyu.extension.settings.KizuSettings;
@@ -70,6 +76,35 @@ public final class Utils {
                 }
             };
 
+    private static final ComponentCallbacks2 MEMORY_CALLBACKS = new ComponentCallbacks2() {
+        @Override
+        public void onTrimMemory(int level) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+                    || level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                trimExtensionCaches(level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
+            }
+        }
+
+        @Override
+        public void onConfigurationChanged(Configuration newConfig) {}
+
+        @Override
+        public void onLowMemory() {
+            trimExtensionCaches(true);
+        }
+    };
+
+    private static void trimExtensionCaches(boolean critical) {
+        try { EmotePickerImages.trimMemory(); } catch (Throwable ignored) {}
+        try { io.github.bakwudo.uyu.extension.danmaku.EmoteImages.clearCache(); } catch (Throwable ignored) {}
+        try { KizuRecommended.trimMemory(); } catch (Throwable ignored) {}
+        try { EmoteSupport.trimDetached(); } catch (Throwable ignored) {}
+        if (critical) {
+            try { DeletedMessagesSupport.clearCache(); } catch (Throwable ignored) {}
+        }
+        try { ChatHistory.trimMemory(critical); } catch (Throwable ignored) {}
+    }
+
     private Utils() {}
 
     public static void setContext(Context appContext) {
@@ -85,9 +120,11 @@ public final class Utils {
                 if (registeredApplication != application) {
                     if (registeredApplication != null) {
                         registeredApplication.unregisterActivityLifecycleCallbacks(ACTIVITY_CALLBACKS);
+                        registeredApplication.unregisterComponentCallbacks(MEMORY_CALLBACKS);
                     }
                     registeredApplication = application;
                     application.registerActivityLifecycleCallbacks(ACTIVITY_CALLBACKS);
+                    application.registerComponentCallbacks(MEMORY_CALLBACKS);
                 }
             }
         } catch (Throwable ignored) {}

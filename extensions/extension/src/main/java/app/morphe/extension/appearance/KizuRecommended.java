@@ -100,6 +100,10 @@ public final class KizuRecommended {
 
     private KizuRecommended() {}
 
+    public static void trimMemory() {
+        IMAGES.evictAll();
+    }
+
     /**
      * Binds directly to Twitch's Following RecyclerView created in HidePromotionsPatch.onViewCreated.
      * Avoids any DecorView OnGlobalLayoutListener polling.

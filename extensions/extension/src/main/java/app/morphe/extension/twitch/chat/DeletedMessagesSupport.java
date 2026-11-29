@@ -13,6 +13,7 @@ import android.text.style.ClickableSpan;
 import android.text.style.DynamicDrawableSpan;
 import android.text.style.ForegroundColorSpan;
 import android.text.style.StrikethroughSpan;
+import android.text.style.StyleSpan;
 import android.util.Log;
 import android.widget.TextView;
 
@@ -28,12 +29,12 @@ import io.github.bakwudo.uyu.extension.settings.Settings;
 public final class DeletedMessagesSupport {
     private static final String DIAGNOSTIC_TAG = "KizuDeletedStyle";
     private static final String DELETED_MARKER = "<message deleted>";
-    private static final int ORIGINAL_CACHE_LIMIT = 1_500;
-    private static final long ORIGINAL_CACHE_TTL_MS = 5L * 60L * 1000L;
+    private static final int ORIGINAL_CACHE_LIMIT = 200;
+    private static final long ORIGINAL_CACHE_TTL_MS = 2L * 60L * 1000L;
     private static final Object ORIGINAL_CACHE_LOCK = new Object();
     private static long lastOriginalCachePruneAt;
     private static final Map<String, CachedOriginal> ORIGINAL_MESSAGES =
-            new LinkedHashMap<>(512, 0.75f, true) {
+            new LinkedHashMap<>(128, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<String, CachedOriginal> eldest) {
                     return size() > ORIGINAL_CACHE_LIMIT;
@@ -59,10 +60,12 @@ public final class DeletedMessagesSupport {
 
     private static final class CachedOriginal {
         final SpannedString text;
+        final int bodyStart;
         final long capturedAt;
 
-        CachedOriginal(SpannedString text, long capturedAt) {
+        CachedOriginal(SpannedString text, int bodyStart, long capturedAt) {
             this.text = text;
+            this.bodyStart = bodyStart;
             this.capturedAt = capturedAt;
         }
     }
@@ -74,13 +77,16 @@ public final class DeletedMessagesSupport {
 
     private DeletedMessagesSupport() {}
 
+    public static void clearCache() {
+        synchronized (ORIGINAL_CACHE_LOCK) {
+            ORIGINAL_MESSAGES.clear();
+        }
+    }
+
     public static void onRowBound(Object messageModel, TextView textView) {
         if (textView == null) return;
         try {
             if (!Settings.CHAT_DELETED_MESSAGES.get()) return;
-            String messageId = readMessageId(messageModel);
-            if (messageId == null || messageId.isEmpty()) return;
-
             CharSequence current = textView.getText();
             if (current == null || current.length() == 0) return;
 
@@ -92,22 +98,35 @@ public final class DeletedMessagesSupport {
                     textView.setText(recovered, TextView.BufferType.SPANNABLE);
                     return;
                 }
-                SpannedString cached = findCachedOriginal(messageId, SystemClock.uptimeMillis());
-                if (cached != null && cached.length() > 0) {
-                    SpannableStringBuilder restored = new SpannableStringBuilder(cached);
-                    int bodyStart = findMessageBodyStart(restored);
+                String messageId = readMessageId(messageModel);
+                if (messageId == null || messageId.isEmpty()) return;
+                CachedOriginal cached = findCachedOriginal(messageId, SystemClock.uptimeMillis());
+                if (cached != null && cached.text != null && cached.text.length() > 0) {
+                    SpannableStringBuilder restored = new SpannableStringBuilder(cached.text);
+                    int bodyStart = cached.bodyStart > 0 && cached.bodyStart <= restored.length()
+                            ? cached.bodyStart
+                            : findMessageBodyStart(restored);
                     applyDeletedStyle(restored, bodyStart, restored.length());
                     textView.setText(SpannedString.valueOf(restored), TextView.BufferType.SPANNABLE);
                 }
                 return;
             }
 
-            SpannedString snapshot = new SpannedString(current);
+            // Skip caching non-deleted rows during extreme chat floods to avoid span/map allocations.
+            if (ChatFlow.level() >= ChatFlow.FLOOD) {
+                return;
+            }
+
+            String messageId = readMessageId(messageModel);
+            if (messageId == null || messageId.isEmpty()) return;
+
+            int bodyStart = current instanceof Spanned ? findMessageBodyStart((Spanned) current) : 0;
+            SpannedString snapshot = sanitizeForCache(current);
             long now = SystemClock.uptimeMillis();
             synchronized (ORIGINAL_CACHE_LOCK) {
-                ORIGINAL_MESSAGES.put(messageId, new CachedOriginal(snapshot, now));
-                if (ORIGINAL_MESSAGES.size() > 256
-                        && now - lastOriginalCachePruneAt >= 60_000L) {
+                ORIGINAL_MESSAGES.put(messageId, new CachedOriginal(snapshot, bodyStart, now));
+                if (ORIGINAL_MESSAGES.size() > 100
+                        && now - lastOriginalCachePruneAt >= 45_000L) {
                     lastOriginalCachePruneAt = now;
                     Iterator<Map.Entry<String, CachedOriginal>> iterator =
                             ORIGINAL_MESSAGES.entrySet().iterator();
@@ -123,7 +142,42 @@ public final class DeletedMessagesSupport {
         }
     }
 
-    private static SpannedString findCachedOriginal(String messageId, long now) {
+    /**
+     * Copies only plain text plus pure color/style spans, stripping ClickableSpan and Drawable
+     * spans so cached originals NEVER retain ChatPresenter, Fragment, View, or Bitmap graphs.
+     */
+    private static SpannedString sanitizeForCache(CharSequence source) {
+        String plain = source.toString();
+        if (!(source instanceof Spanned spanned) || plain.isEmpty()) {
+            return new SpannedString(plain);
+        }
+        ForegroundColorSpan[] colors = spanned.getSpans(0, spanned.length(), ForegroundColorSpan.class);
+        StyleSpan[] styles = spanned.getSpans(0, spanned.length(), StyleSpan.class);
+        if (colors.length == 0 && styles.length == 0) {
+            return new SpannedString(plain);
+        }
+        SpannableStringBuilder clean = new SpannableStringBuilder(plain);
+        int len = clean.length();
+        for (ForegroundColorSpan c : colors) {
+            int s = Math.max(0, Math.min(len, spanned.getSpanStart(c)));
+            int e = Math.max(s, Math.min(len, spanned.getSpanEnd(c)));
+            if (e > s) {
+                clean.setSpan(new ForegroundColorSpan(c.getForegroundColor()),
+                        s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        for (StyleSpan st : styles) {
+            int s = Math.max(0, Math.min(len, spanned.getSpanStart(st)));
+            int e = Math.max(s, Math.min(len, spanned.getSpanEnd(st)));
+            if (e > s) {
+                clean.setSpan(new StyleSpan(st.getStyle()),
+                        s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+        }
+        return SpannedString.valueOf(clean);
+    }
+
+    private static CachedOriginal findCachedOriginal(String messageId, long now) {
         synchronized (ORIGINAL_CACHE_LOCK) {
             CachedOriginal cached = ORIGINAL_MESSAGES.get(messageId);
             if (cached == null) return null;
@@ -131,7 +185,7 @@ public final class DeletedMessagesSupport {
                 ORIGINAL_MESSAGES.remove(messageId);
                 return null;
             }
-            return cached.text;
+            return cached;
         }
     }
 
@@ -192,18 +246,21 @@ public final class DeletedMessagesSupport {
             }
         }
 
+        if (cached == MISSING_FIELD) {
+            return null;
+        }
         String parsed = readMessageIdFromDataClassString(model);
-        if (cached == null && parsed != null) {
+        if (parsed != null) {
             Field discovered = discoverStringFieldWithValue(type, model, parsed);
             MESSAGE_ID_FIELDS.putIfAbsent(type, discovered != null ? discovered : MISSING_FIELD);
-        } else if (cached == null) {
+        } else {
             MESSAGE_ID_FIELDS.putIfAbsent(type, MISSING_FIELD);
         }
         return parsed;
     }
 
     private static Field discoverStringFieldWithValue(Class<?> type, Object model, String expected) {
-        Field match = null;
+        Field firstMatch = null;
         for (Class<?> current = type; current != null && current != Object.class;
              current = current.getSuperclass()) {
             try {
@@ -214,13 +271,16 @@ public final class DeletedMessagesSupport {
                     field.setAccessible(true);
                     Object val = field.get(model);
                     if (expected.equals(val)) {
-                        if (match != null) return null; // Ambiguous, keep toString fallback.
-                        match = field;
+                        // In Kotlin data class MessageRecyclerItem(val messageId: String, ...),
+                        // messageId is the first String field; return first match so we never fall back to toString().
+                        if (firstMatch == null) {
+                            firstMatch = field;
+                        }
                     }
                 }
             } catch (Throwable ignored) {}
         }
-        return match;
+        return firstMatch;
     }
 
     private static String readMessageIdFromDataClassString(Object model) {

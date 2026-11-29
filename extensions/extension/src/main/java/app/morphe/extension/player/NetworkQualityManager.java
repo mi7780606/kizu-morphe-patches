@@ -37,8 +37,8 @@ public final class NetworkQualityManager {
     private static final String TAG = "KizuNetQuality";
     private static final String IVS_PKG = "com.amazonaws.ivs.player.";
 
-    private static final long NATIVE_POLL_INTERVAL_MS = 350L;
-    private static final int NATIVE_MAX_POLL_ATTEMPTS = 24;
+    private static final long NATIVE_POLL_INTERVAL_MS = 120L;
+    private static final int NATIVE_MAX_POLL_ATTEMPTS = 25;
 
     public static final String[] PRESET_VALUES = {
             "auto",
@@ -236,7 +236,7 @@ public final class NetworkQualityManager {
     }
 
     private static void scheduleNativeStartupAttempt(int gen, int attempt, int verifyPass) {
-        long delay = attempt == 0 ? 200L : (verifyPass == 1 ? 900L : (verifyPass == 2 ? 1300L : NATIVE_POLL_INTERVAL_MS));
+        long delay = attempt == 0 ? 60L : (verifyPass == 1 ? 750L : NATIVE_POLL_INTERVAL_MS);
         MAIN.postDelayed(() -> {
             if (gen != activePollGeneration || !isEnabled()) return;
             Object ivs = lastNativeIvsPlayer.get();
@@ -261,9 +261,7 @@ public final class NetworkQualityManager {
                 if (verifyPass == 0) {
                     Log.i(TAG, "Applied native stream quality: " + applied
                             + " (preset=" + preset + ", network=" + net + ")");
-                }
-                if (verifyPass < 2) {
-                    scheduleNativeStartupAttempt(gen, attempt + 1, verifyPass + 1);
+                    scheduleNativeStartupAttempt(gen, attempt + 1, 1);
                 }
                 return;
             }
@@ -334,12 +332,18 @@ public final class NetworkQualityManager {
                     IvsQuality capped = pickMaxHeight(videoOnly, capMaxHeight);
                     return commitQuality(wrapper, ivsPlayer, setAutoQuality, setQuality, capped);
                 }
-                invokeWrapperQualitySetter(wrapper, "auto");
+                if (Boolean.TRUE.equals(isAutoQualityEnabled(ivsPlayer))) {
+                    return "Auto";
+                }
+                boolean wrapperHandled = invokeWrapperQualitySetter(wrapper, "auto");
+                if (wrapperHandled && Boolean.TRUE.equals(isAutoQualityEnabled(ivsPlayer))) {
+                    return "Auto";
+                }
                 if (setAutoQuality != null) {
                     setAutoQuality.invoke(ivsPlayer, Boolean.TRUE);
                     return "Auto";
                 }
-                return null;
+                return wrapperHandled ? "Auto" : null;
             }
 
             if ("audio_only".equals(norm)) {
@@ -362,12 +366,18 @@ public final class NetworkQualityManager {
 
             int targetH = parseHeightPreset(norm);
             if (targetH <= 0) {
-                invokeWrapperQualitySetter(wrapper, "auto");
+                if (Boolean.TRUE.equals(isAutoQualityEnabled(ivsPlayer))) {
+                    return "Auto";
+                }
+                boolean wrapperHandled = invokeWrapperQualitySetter(wrapper, "auto");
+                if (wrapperHandled && Boolean.TRUE.equals(isAutoQualityEnabled(ivsPlayer))) {
+                    return "Auto";
+                }
                 if (setAutoQuality != null) {
                     setAutoQuality.invoke(ivsPlayer, Boolean.TRUE);
                     return "Auto";
                 }
-                return null;
+                return wrapperHandled ? "Auto" : null;
             }
             int effectiveMax = capMaxHeight > 0 ? Math.min(targetH, capMaxHeight) : targetH;
             IvsQuality chosen = pickMaxHeight(videoOnly, effectiveMax);
@@ -391,8 +401,15 @@ public final class NetworkQualityManager {
                                         Method setAutoQuality, Method setQuality,
                                         IvsQuality chosen) throws Exception {
         if (chosen == null) return null;
+        // Skip completely if IVS is already locked onto the exact target quality (prevents double load / rebuffer).
+        if (isAlreadyAtTargetQuality(ivsPlayer, chosen)) {
+            return chosen.label;
+        }
         if (!chosen.name.isEmpty()) {
-            invokeWrapperQualitySetter(wrapper, chosen.name);
+            boolean wrapperUpdated = invokeWrapperQualitySetter(wrapper, chosen.name);
+            if (wrapperUpdated && isAlreadyAtTargetQuality(ivsPlayer, chosen)) {
+                return chosen.label;
+            }
         }
         if (setAutoQuality != null) {
             try { setAutoQuality.invoke(ivsPlayer, Boolean.FALSE); } catch (Throwable ignored) {}
@@ -401,12 +418,52 @@ public final class NetworkQualityManager {
         return chosen.label;
     }
 
+    private static boolean isAlreadyAtTargetQuality(Object ivsPlayer, IvsQuality chosen) {
+        if (ivsPlayer == null || chosen == null) return false;
+        Boolean autoMode = isAutoQualityEnabled(ivsPlayer);
+        if (Boolean.TRUE.equals(autoMode)) return false;
+        Object current = readCurrentQuality(ivsPlayer);
+        return matchesQuality(current, chosen);
+    }
+
+    private static Boolean isAutoQualityEnabled(Object ivsPlayer) {
+        try {
+            Method m = findMethod(ivsPlayer.getClass(), "isAutoQualityMode");
+            if (m == null) return null;
+            Object v = m.invoke(ivsPlayer);
+            return v instanceof Boolean b ? b : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object readCurrentQuality(Object ivsPlayer) {
+        try {
+            Method m = findMethod(ivsPlayer.getClass(), "getQuality");
+            return m == null ? null : m.invoke(ivsPlayer);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean matchesQuality(Object currentRaw, IvsQuality target) {
+        if (currentRaw == null || target == null) return false;
+        if (currentRaw == target.raw || currentRaw.equals(target.raw)) return true;
+        String curName = invokeString(currentRaw, "getName");
+        if (curName != null && !curName.isEmpty() && curName.equalsIgnoreCase(target.name)) {
+            return true;
+        }
+        int curHeight = invokeInt(currentRaw, "getHeight");
+        int curBitrate = invokeInt(currentRaw, "getBitrate");
+        return curHeight > 0 && curHeight == target.height && (target.bitrate <= 0 || curBitrate == target.bitrate);
+    }
+
     /**
      * Updates Twitch's own wrapper quality state via its unique {@code (String, boolean)V} method
      * so Twitch's UI gear menu and presenter state stay synchronized and never revert IVS quality.
      */
-    private static void invokeWrapperQualitySetter(Object wrapper, String qualityName) {
-        if (wrapper == null || qualityName == null || qualityName.isEmpty()) return;
+    private static boolean invokeWrapperQualitySetter(Object wrapper, String qualityName) {
+        if (wrapper == null || qualityName == null || qualityName.isEmpty()) return false;
         try {
             Class<?> cls = wrapper.getClass();
             Method setter = WRAPPER_QUALITY_METHOD_CACHE.get(cls);
@@ -419,8 +476,10 @@ public final class NetworkQualityManager {
             }
             if (setter != null) {
                 setter.invoke(wrapper, qualityName, Boolean.FALSE);
+                return true;
             }
         } catch (Throwable ignored) {}
+        return false;
     }
 
     private static Method findUniqueWrapperQualityMethod(Class<?> startClass) {

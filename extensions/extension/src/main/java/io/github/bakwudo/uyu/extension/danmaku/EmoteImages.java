@@ -21,7 +21,7 @@ import io.github.bakwudo.uyu.extension.Utils;
 /**
  * Downloads and caches Twitch emote images without UI-thread locks or per-frame String allocations.
  */
-final class EmoteImages {
+public final class EmoteImages {
     private static final String URL_FORMAT = "https://static-cdn.jtvnw.net/emoticons/v1/%s/%s";
     private static final long RETRY_DELAY_MS = 60_000;
     private static final int MAX_FAILED_CACHE = 512;
@@ -88,6 +88,10 @@ final class EmoteImages {
 
     static Bitmap get(String emoteId, float size) {
         return get(new DanmakuComment.Emote(emoteId), tierForSize(size));
+    }
+
+    public static void clearCache() {
+        cache.evictAll();
     }
 
     private static void load(String key, String url) {

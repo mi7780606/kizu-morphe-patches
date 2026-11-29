@@ -84,7 +84,24 @@ public final class AdBypassOverlayPlayer {
         if (cur == null) return;
         if (nativePlayer == null || cur.belongsToNativePlayer(nativePlayer)) {
             active = null;
-            cur.release();
+            cur.release(false);
+        }
+    }
+
+    /**
+     * Stops the overlay player during a {@code dispatchDetachedFromWindow} pass without mutating
+     * any detaching parent {@link ViewGroup}'s child array synchronously.
+     */
+    public static void stopFromDetach(Object nativePlayer) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            MAIN.post(() -> stopFromDetach(nativePlayer));
+            return;
+        }
+        ActiveOverlay cur = active;
+        if (cur == null) return;
+        if (nativePlayer == null || cur.belongsToNativePlayer(nativePlayer)) {
+            active = null;
+            cur.release(true);
         }
     }
 
@@ -99,7 +116,7 @@ public final class AdBypassOverlayPlayer {
         ActiveOverlay cur = active;
         if (cur != null && !cur.channelLogin.equals(normalized)) {
             active = null;
-            cur.release();
+            cur.release(false);
         }
     }
 
@@ -112,7 +129,7 @@ public final class AdBypassOverlayPlayer {
         ActiveOverlay cur = active;
         active = null;
         if (cur != null) {
-            cur.release();
+            cur.release(false);
         }
     }
 
@@ -134,7 +151,7 @@ public final class AdBypassOverlayPlayer {
         ActiveOverlay cur = active;
         if (cur != null && cur.belongsToActivity(activity)) {
             active = null;
-            cur.release();
+            cur.release(true);
         }
     }
 
@@ -144,12 +161,13 @@ public final class AdBypassOverlayPlayer {
         private final WeakReference<Object> nativePlayerRef;
         private final WeakReference<Activity> activityRef;
         private final String channelLogin;
+        private final int miniPlayerLayoutId;
 
         private final FrameLayout rootView;
         private final FrameLayout videoBox;
         private final TextureView textureView;
         private final LinearLayout statusChip;
-        private final TextView muteBtn;
+        private final TextView emojiBadge;
         private final MultiStreamPlayer player;
         private final View.OnLayoutChangeListener containerLayoutListener;
         private final Runnable retryRunnable = this::loadBackupStream;
@@ -171,6 +189,8 @@ public final class AdBypassOverlayPlayer {
             this.channelLogin = channelLogin;
 
             Context c = container.getContext();
+            this.miniPlayerLayoutId = Utils.getResourceId(c, "draggable_layout", "id");
+
             rootView = new FrameLayout(c);
             rootView.setTag(VIEW_TAG);
             rootView.setBackgroundColor(Color.BLACK);
@@ -192,33 +212,25 @@ public final class AdBypassOverlayPlayer {
             videoBox.addView(textureView, new FrameLayout.LayoutParams(-1, -1));
             rootView.addView(videoBox, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
-            // Compact unobtrusive badge + mute toggle in top-left corner (hidden automatically in mini-player/PiP).
+            // Emoji-only indicator + mute toggle in top-left corner (hidden automatically in mini-player/PiP).
             statusChip = new LinearLayout(c);
             statusChip.setOrientation(LinearLayout.HORIZONTAL);
-            statusChip.setGravity(Gravity.CENTER_VERTICAL);
-            statusChip.setPadding(TwitchUi.dp(c, 8f), TwitchUi.dp(c, 4f),
-                    TwitchUi.dp(c, 6f), TwitchUi.dp(c, 4f));
+            statusChip.setGravity(Gravity.CENTER);
+            statusChip.setPadding(TwitchUi.dp(c, 7f), TwitchUi.dp(c, 3.5f),
+                    TwitchUi.dp(c, 7f), TwitchUi.dp(c, 3.5f));
             statusChip.setBackground(TwitchUi.roundedRect(0xAA18181B, TwitchUi.dp(c, 12f),
                     Math.max(1, TwitchUi.dp(c, 0.75f)), 0x669147FF));
+            statusChip.setClickable(true);
+            statusChip.setFocusable(true);
+            statusChip.setOnClickListener(v -> toggleUserMute());
 
-            TextView badgeLabel = new TextView(c);
-            badgeLabel.setText("🛡 広告回避中");
-            badgeLabel.setTextColor(0xFFEFEFF1);
-            badgeLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-            badgeLabel.setTypeface(Typeface.DEFAULT_BOLD);
-            statusChip.addView(badgeLabel);
-
-            muteBtn = new TextView(c);
-            muteBtn.setText("🔊");
-            muteBtn.setTextColor(Color.WHITE);
-            muteBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-            muteBtn.setGravity(Gravity.CENTER);
-            muteBtn.setPadding(TwitchUi.dp(c, 6f), TwitchUi.dp(c, 1f),
-                    TwitchUi.dp(c, 2f), TwitchUi.dp(c, 1f));
-            muteBtn.setClickable(true);
-            muteBtn.setFocusable(true);
-            muteBtn.setOnClickListener(v -> toggleUserMute());
-            statusChip.addView(muteBtn);
+            emojiBadge = new TextView(c);
+            emojiBadge.setText("🛡 🔊");
+            emojiBadge.setTextColor(Color.WHITE);
+            emojiBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            emojiBadge.setTypeface(Typeface.DEFAULT_BOLD);
+            emojiBadge.setGravity(Gravity.CENTER);
+            statusChip.addView(emojiBadge);
 
             FrameLayout.LayoutParams chipLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
             chipLp.setMargins(TwitchUi.dp(c, 10f), TwitchUi.dp(c, 10f), 0, 0);
@@ -231,7 +243,7 @@ public final class AdBypassOverlayPlayer {
                     if (active == ActiveOverlay.this) {
                         active = null;
                     }
-                    release();
+                    release(true);
                 }
             });
 
@@ -421,7 +433,27 @@ public final class AdBypassOverlayPlayer {
         }
 
         private void updateMuteChip() {
-            muteBtn.setText(userMuted ? "🔇" : "🔊");
+            emojiBadge.setText(userMuted ? "🛡 🔇" : "🛡 🔊");
+        }
+
+        private boolean isMiniPlayerOrPip(ViewGroup container, int containerW, int containerH) {
+            Activity act = activityRef.get();
+            if (act != null && act.isInPictureInPictureMode()) {
+                return true;
+            }
+            if (container != null && miniPlayerLayoutId != 0) {
+                for (ViewParent p = container.getParent(); p instanceof View v; p = v.getParent()) {
+                    if (v.getId() == miniPlayerLayoutId) {
+                        ViewGroup.LayoutParams mlp = v.getLayoutParams();
+                        if (mlp != null && mlp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+                            return true;
+                        }
+                        break;
+                    }
+                }
+            }
+            Context c = rootView.getContext();
+            return containerW < TwitchUi.dp(c, 260f) || containerH < TwitchUi.dp(c, 130f);
         }
 
         private void fitVideoAspect16x9(int containerW, int containerH) {
@@ -439,8 +471,9 @@ public final class AdBypassOverlayPlayer {
                 lp.gravity = Gravity.CENTER;
                 videoBox.setLayoutParams(lp);
             }
-            int minChipH = TwitchUi.dp(rootView.getContext(), 110f);
-            statusChip.setVisibility(containerH >= minChipH ? View.VISIBLE : View.GONE);
+            boolean hideChip = isMiniPlayerOrPip(containerRef.get(), containerW, containerH);
+            statusChip.setVisibility(hideChip ? View.GONE : View.VISIBLE);
+            statusChip.setClickable(!hideChip);
         }
 
         void pause() {
@@ -466,7 +499,7 @@ public final class AdBypassOverlayPlayer {
             }
         }
 
-        void release() {
+        void release(boolean fromDetach) {
             if (released) return;
             released = true;
             MAIN.removeCallbacks(retryRunnable);
@@ -477,11 +510,21 @@ public final class AdBypassOverlayPlayer {
             if (container != null) {
                 try { container.removeOnLayoutChangeListener(containerLayoutListener); } catch (Throwable ignored) {}
             }
-            ViewParent parent = rootView.getParent();
-            if (parent instanceof ViewGroup group) {
-                try { group.removeView(rootView); } catch (Throwable ignored) {}
+            if (!fromDetach) {
+                ViewParent parent = rootView.getParent();
+                if (parent instanceof ViewGroup group) {
+                    try { group.removeView(rootView); } catch (Throwable ignored) {}
+                }
+                setAdBlockCoverVisible(true);
+            } else {
+                // Never mutate parent's children synchronously during ViewGroup.dispatchDetachedFromWindow().
+                MAIN.post(() -> {
+                    ViewParent parent = rootView.getParent();
+                    if (parent instanceof ViewGroup group && group.isAttachedToWindow()) {
+                        try { group.removeView(rootView); } catch (Throwable ignored) {}
+                    }
+                });
             }
-            setAdBlockCoverVisible(true);
         }
     }
 }

@@ -42,8 +42,11 @@ public final class DanmakuPatch {
             boolean paused;
             if (name.equals("PLAYING")) {
                 paused = false;
-            } else if (name.equals("PAUSED") || name.equals("STOPPED")) {
+            } else if (name.equals("PAUSED")) {
                 paused = true;
+            } else if (name.equals("STOPPED")) {
+                paused = true;
+                try { app.morphe.extension.ads.BlockAdsPatch.onNativePlayerStopped(); } catch (Throwable ignored) {}
             } else {
                 return;
             }

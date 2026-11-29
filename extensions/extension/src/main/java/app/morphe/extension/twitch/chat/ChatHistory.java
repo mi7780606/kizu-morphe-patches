@@ -63,11 +63,12 @@ public final class ChatHistory {
     private static final String TAG = "KizuChatHistory";
 
     public static final boolean ENABLED = true;
-    private static final int MAX_PER_USER = 100;
-    private static final int MAX_USERS = 3000;
-    private static final int MAX_TOTAL = 5000;
-    private static final int MAX_SEEN_IDS = 5000;
-    private static final int MAX_TEXT = 500;
+    private static final int MAX_PER_USER = 50;
+    private static final int MAX_USERS = 800;
+    private static final int MAX_TOTAL = 1500;
+    private static final int MAX_SEEN_IDS = 1500;
+    private static final int MAX_TEXT = 300;
+    private static final int MAX_FLOOD_BATCH_RECORD = 16;
     private static final long TAP_TIMEOUT_MS = 400;
 
     private static final Pattern TIME_PREFIX = Pattern.compile(
@@ -150,13 +151,40 @@ public final class ChatHistory {
 
     // ===================== 記録（受信データ） =====================
 
+    public static void trimMemory(boolean clearAll) {
+        synchronized (LOCK) {
+            if (clearAll) {
+                USERS.clear();
+                BY_DISPLAY.clear();
+                SEEN_IDS.clear();
+                total = 0;
+                return;
+            }
+            int targetTotal = MAX_TOTAL / 2;
+            while (total > targetTotal && !USERS.isEmpty()) {
+                Iterator<Map.Entry<String, User>> it = USERS.entrySet().iterator();
+                if (!it.hasNext()) break;
+                User old = it.next().getValue();
+                total -= old.entries.size();
+                if (old.display != null) BY_DISPLAY.remove(old.display.toLowerCase(Locale.ROOT));
+                it.remove();
+            }
+        }
+    }
+
     public static void onMessages(String channelId, List<?> messages, boolean fromHistory) {
         if (!ENABLED || messages == null || messages.isEmpty() || !on()) return;
         try {
             if (channelId != null) currentChannel = channelId;
+            int size = messages.size();
+            int startIdx = 0;
+            if (!fromHistory && ChatFlow.level() >= ChatFlow.FLOOD && size > MAX_FLOOD_BATCH_RECORD) {
+                startIdx = size - MAX_FLOOD_BATCH_RECORD;
+            }
             long now = System.currentTimeMillis();
-            ArrayList<Object[]> rows = new ArrayList<>(messages.size());
-            for (Object m : messages) {
+            ArrayList<Object[]> rows = new ArrayList<>(size - startIdx);
+            for (int i = startIdx; i < size; i++) {
+                Object m = messages.get(i);
                 Object info = ChatMessages.messageInfo(m);
                 if (info == null) continue;
                 Object ui = ChatMessages.userInfo(info);
@@ -247,12 +275,6 @@ public final class ChatHistory {
             if (!(prev instanceof RowBinder)) {
                 group.setOnHierarchyChangeListener(new RowBinder(hierarchyReflectFailed ? null : prev));
             }
-            group.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-                if (broken || !on() || !(v instanceof ViewGroup g)) return;
-                for (int i = 0; i < g.getChildCount(); i++) {
-                    bindRowView(g.getChildAt(i));
-                }
-            });
         } catch (Throwable t) {
             fail("attach failed", t);
         }

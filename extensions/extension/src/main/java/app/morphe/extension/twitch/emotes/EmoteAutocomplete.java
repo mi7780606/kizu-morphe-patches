@@ -63,6 +63,13 @@ public final class EmoteAutocomplete {
     private static final CopyOnWriteArrayList<WeakReference<InputState>> STATES =
             new CopyOnWriteArrayList<>();
 
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static volatile boolean imageRefreshPending;
+    private static final Runnable COALESCE_REFRESH = () -> {
+        imageRefreshPending = false;
+        refreshAll();
+    };
+
     private EmoteAutocomplete() {}
 
     public static void startActivityDiscovery(Context context) {
@@ -134,7 +141,8 @@ public final class EmoteAutocomplete {
 
     public static void attachFromChatRow(TextView chatRow) {
         try {
-            if (chatRow == null) return;
+            if (chatRow == null || !Settings.EMOTES_THIRD_PARTY.get()
+                    || !Settings.EMOTES_AUTOCOMPLETE.get()) return;
             View root = chatRow.getRootView();
             if (root != null) startDiscovery(root, "chat-row");
         } catch (Throwable error) {
@@ -203,7 +211,9 @@ public final class EmoteAutocomplete {
     }
 
     static void onImageLoaded(String url) {
-        if (url != null) refreshAll();
+        if (url == null || imageRefreshPending || STATES.isEmpty()) return;
+        imageRefreshPending = true;
+        MAIN.postDelayed(COALESCE_REFRESH, 80L);
     }
 
     public static boolean shouldOpenAutocomplete(CharSequence text) {

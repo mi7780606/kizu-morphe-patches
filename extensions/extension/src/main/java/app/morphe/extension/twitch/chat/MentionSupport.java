@@ -30,20 +30,39 @@ import io.github.bakwudo.uyu.extension.settings.Settings;
  */
 public final class MentionSupport {
     private static final Object LOCK = new Object();
-    private static final Map<TextView, Object> MODELS =
+    /**
+     * Stores ONLY the primitive identity hash of a mentioning message (never the model object itself!),
+     * breaking the WeakHashMap value->ClickableSpan->ChatPresenter->RecyclerView->TextView leak cycle.
+     */
+    private static final Map<TextView, Integer> MENTION_IDS =
             Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<TextView, Object> SOUND_MODELS =
+    private static final Map<TextView, Integer> SOUND_PLAYED_IDS =
             Collections.synchronizedMap(new WeakHashMap<>());
     private static volatile long lastSoundAtMs = Long.MIN_VALUE;
     private static ToneGenerator toneGenerator;
 
     private static final Field[] EMPTY_PATH = new Field[0];
+    private static final Field NO_BOOLEAN_FIELD;
     private static final ConcurrentHashMap<Class<?>, Field[]> LIVE_MESSAGE_PATHS =
             new ConcurrentHashMap<>();
+    private static final java.util.Set<Class<?>> LIVE_MESSAGE_CLASSES =
+            ConcurrentHashMap.newKeySet();
+    private static final java.util.Set<Class<?>> NO_LIVE_MESSAGE_MODELS =
+            ConcurrentHashMap.newKeySet();
     private static final ConcurrentHashMap<Class<?>, Field> TOKEN_LIST_FIELDS =
             new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, TokenKind> TOKEN_KINDS =
             new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Field> MENTION_LOCAL_USER_FIELDS =
+            new ConcurrentHashMap<>();
+
+    static {
+        Field sentinel = null;
+        try {
+            sentinel = MentionSupport.class.getDeclaredField("lastSoundAtMs");
+        } catch (NoSuchFieldException ignored) {}
+        NO_BOOLEAN_FIELD = sentinel;
+    }
 
     private enum TokenKind {
         MENTION,
@@ -96,12 +115,17 @@ public final class MentionSupport {
 
     public static void bind(Object messageModel, TextView textView) {
         if (textView == null) return;
+        boolean highlightEnabled = Settings.CHAT_MENTION_HIGHLIGHT.get();
+        boolean soundEnabled = Settings.CHAT_MENTION_SOUND.get();
+        boolean isMention = (highlightEnabled || soundEnabled)
+                && messageModel != null
+                && mentionsLocalUser(messageModel);
         synchronized (LOCK) {
-            SOUND_MODELS.remove(textView);
-            if (messageModel == null) {
-                MODELS.remove(textView);
+            if (isMention) {
+                MENTION_IDS.put(textView, System.identityHashCode(messageModel));
             } else {
-                MODELS.put(textView, messageModel);
+                MENTION_IDS.remove(textView);
+                SOUND_PLAYED_IDS.remove(textView);
             }
         }
     }
@@ -109,17 +133,24 @@ public final class MentionSupport {
     public static void forget(TextView textView) {
         if (textView == null) return;
         synchronized (LOCK) {
-            MODELS.remove(textView);
-            SOUND_MODELS.remove(textView);
+            MENTION_IDS.remove(textView);
+            SOUND_PLAYED_IDS.remove(textView);
+        }
+    }
+
+    public static void clearAll() {
+        synchronized (LOCK) {
+            MENTION_IDS.clear();
+            SOUND_PLAYED_IDS.clear();
         }
     }
 
     public static void apply(TextView textView) {
         if (textView == null) return;
         try {
-            Object model;
+            Integer mentionId;
             synchronized (LOCK) {
-                model = MODELS.get(textView);
+                mentionId = MENTION_IDS.get(textView);
             }
 
             CharSequence current = textView.getText();
@@ -127,7 +158,7 @@ public final class MentionSupport {
 
             boolean highlightEnabled = Settings.CHAT_MENTION_HIGHLIGHT.get();
             boolean soundEnabled = Settings.CHAT_MENTION_SOUND.get();
-            boolean mention = (highlightEnabled || soundEnabled) && mentionsLocalUser(model);
+            boolean mention = mentionId != null && (highlightEnabled || soundEnabled);
 
             Spanned spanned = current instanceof Spanned ? (Spanned) current : null;
             MentionBar[] oldBars = spanned == null
@@ -165,19 +196,19 @@ public final class MentionSupport {
             textView.setText(new SpannedString(out), TextView.BufferType.SPANNABLE);
 
             if (mention && soundEnabled) {
-                maybePlayMentionSound(textView, model);
+                maybePlayMentionSound(textView, mentionId);
             }
         } catch (Throwable ignored) {}
     }
 
-    private static void maybePlayMentionSound(TextView textView, Object model) {
-        if (textView == null || model == null) return;
+    private static void maybePlayMentionSound(TextView textView, Integer mentionId) {
+        if (textView == null || mentionId == null) return;
 
         long now = SystemClock.uptimeMillis();
         int cooldown = Settings.CHAT_MENTION_SOUND_COOLDOWN_MS.get();
         synchronized (LOCK) {
-            if (SOUND_MODELS.get(textView) == model) return;
-            SOUND_MODELS.put(textView, model);
+            if (mentionId.equals(SOUND_PLAYED_IDS.get(textView))) return;
+            SOUND_PLAYED_IDS.put(textView, mentionId);
             if (lastSoundAtMs != Long.MIN_VALUE && now - lastSoundAtMs < cooldown) {
                 return;
             }
@@ -214,20 +245,72 @@ public final class MentionSupport {
             TokenKind kind = TOKEN_KINDS.get(tokenClass);
             if (kind == TokenKind.OTHER) continue;
 
-            String value = safeString(token);
             if (kind == null) {
+                String value = safeString(token);
                 kind = value.startsWith(MENTION_PREFIX) ? TokenKind.MENTION : TokenKind.OTHER;
                 TOKEN_KINDS.putIfAbsent(tokenClass, kind);
+                if (kind != TokenKind.MENTION) continue;
+                boolean expected = value.contains("isLocalUser=true");
+                cacheLocalUserField(tokenClass, token, expected, value);
+                if (expected) return true;
+                continue;
             }
-            if (kind == TokenKind.MENTION && value.contains("isLocalUser=true")) {
+
+            Field localUserField = MENTION_LOCAL_USER_FIELDS.get(tokenClass);
+            if (localUserField != null && localUserField != NO_BOOLEAN_FIELD) {
+                try {
+                    if (Boolean.TRUE.equals(localUserField.get(token))) {
+                        return true;
+                    }
+                    continue;
+                } catch (Throwable ignored) {}
+            }
+            String value = safeString(token);
+            boolean expected = value.contains("isLocalUser=true");
+            if (localUserField == null) {
+                cacheLocalUserField(tokenClass, token, expected, value);
+            }
+            if (expected) {
                 return true;
             }
         }
         return false;
     }
 
+    private static void cacheLocalUserField(Class<?> tokenClass, Object token, boolean expected, String rawStr) {
+        if (!rawStr.contains("isLocalUser=")) {
+            if (NO_BOOLEAN_FIELD != null) MENTION_LOCAL_USER_FIELDS.putIfAbsent(tokenClass, NO_BOOLEAN_FIELD);
+            return;
+        }
+        Field candidate = null;
+        int boolCount = 0;
+        for (Class<?> cur = tokenClass; cur != null && cur != Object.class; cur = cur.getSuperclass()) {
+            try {
+                for (Field f : cur.getDeclaredFields()) {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    if (f.getType() == boolean.class || f.getType() == Boolean.class) {
+                        f.setAccessible(true);
+                        boolCount++;
+                        if ("isLocalUser".equals(f.getName())) {
+                            MENTION_LOCAL_USER_FIELDS.putIfAbsent(tokenClass, f);
+                            return;
+                        }
+                        Object val = f.get(token);
+                        if (val instanceof Boolean b && b == expected) {
+                            candidate = f;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (boolCount == 1 && candidate != null) {
+            MENTION_LOCAL_USER_FIELDS.putIfAbsent(tokenClass, candidate);
+        }
+    }
+
     private static Object resolveLiveMessage(Object model) {
         Class<?> modelClass = model.getClass();
+        if (NO_LIVE_MESSAGE_MODELS.contains(modelClass)) return null;
         Field[] cachedPath = LIVE_MESSAGE_PATHS.get(modelClass);
         if (cachedPath != null) {
             if (cachedPath.length == 0) return model;
@@ -237,7 +320,7 @@ public final class MentionSupport {
                     if (cur == null) return null;
                     cur = f.get(cur);
                 }
-                if (cur != null && safeString(cur).startsWith(LIVE_MESSAGE_PREFIX)) {
+                if (cur != null && LIVE_MESSAGE_CLASSES.contains(cur.getClass())) {
                     return cur;
                 }
             } catch (Throwable ignored) {}
@@ -246,7 +329,10 @@ public final class MentionSupport {
         ArrayList<Field> path = new ArrayList<>(3);
         Object found = findLiveMessage(model, 3, new IdentityHashMap<>(), path);
         if (found != null) {
+            LIVE_MESSAGE_CLASSES.add(found.getClass());
             LIVE_MESSAGE_PATHS.putIfAbsent(modelClass, path.toArray(new Field[0]));
+        } else {
+            NO_LIVE_MESSAGE_MODELS.add(modelClass);
         }
         return found;
     }

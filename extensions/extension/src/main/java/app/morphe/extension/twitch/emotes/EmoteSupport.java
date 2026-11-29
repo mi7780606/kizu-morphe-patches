@@ -1,5 +1,8 @@
 package app.morphe.extension.twitch.emotes;
 
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Spannable;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -10,13 +13,17 @@ import android.util.Log;
 import android.view.View;
 import android.widget.TextView;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -27,14 +34,21 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import app.morphe.extension.twitch.chat.ChatFlow;
 import app.morphe.extension.twitch.chat.DeletedMessagesSupport;
 import app.morphe.extension.twitch.chat.MentionSupport;
 import io.github.bakwudo.uyu.extension.Utils;
+import io.github.bakwudo.uyu.extension.danmaku.ChatMessages;
 import io.github.bakwudo.uyu.extension.settings.Settings;
 
 @SuppressWarnings("unused")
 public final class EmoteSupport {
     private static final Object LOCK = new Object();
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final long DETACH_FORGET_DELAY_MS = 1500L;
+    private static final long FLOOD_FRAME_BUDGET_NS = 5_000_000L;
+    private static final int FLOOD_MAX_EMOTES_PER_ROW = 4;
+
     private static final Pattern TIMESTAMP_TEXT = Pattern.compile(
             "(?:timestamp|createdAt|sentAt|time)\\s*=\\s*([^,}\\)]+)",
             Pattern.CASE_INSENSITIVE
@@ -47,7 +61,7 @@ public final class EmoteSupport {
             "getTimestamp", "timestamp", "getCreatedAt", "createdAt",
             "getSentAt", "sentAt", "getTime", "time"
     };
-    private static final Object TIMESTAMP_REGEX_FALLBACK = new Object();
+    private static final Object NO_TIMESTAMP_ACCESSOR = new Object();
     private static final ConcurrentHashMap<Class<?>, Object> TIMESTAMP_ACCESSORS =
             new ConcurrentHashMap<>();
     private static final ThreadLocal<SimpleDateFormat> FMT_24 =
@@ -59,6 +73,9 @@ public final class EmoteSupport {
     private static final EmoteCatalog CATALOG = new EmoteCatalog(EmoteSupport::refreshCatalog);
     private static final EmoteImageLoader IMAGES = new EmoteImageLoader(EmoteSupport::refreshImage);
     private static final NativeEmotePreview PREVIEW = new NativeEmotePreview();
+    private static long currentFloodBucket = -1L;
+    private static long currentFloodSpentNs = 0L;
+
     private static final View.OnAttachStateChangeListener VIEW_LIFECYCLE =
             new View.OnAttachStateChangeListener() {
                 @Override
@@ -78,8 +95,25 @@ public final class EmoteSupport {
                 @Override
                 public void onViewDetachedFromWindow(View view) {
                     try {
-                        stopAnimations(((TextView) view).getText());
-                        if (isScreenGone(view)) forget((TextView) view);
+                        TextView textView = (TextView) view;
+                        stopAnimations(textView.getText());
+                        BoundMessage message;
+                        synchronized (LOCK) {
+                            message = BOUND_MESSAGES.get(textView);
+                        }
+                        if (isScreenGone(view) || message == null || message.pendingImages.isEmpty()) {
+                            forget(textView);
+                            return;
+                        }
+                        // Break any WeakHashMap value->ClickableSpan->ChatPresenter->TextView cycle
+                        // if the row remains detached (e.g. closed VerticalTheatreFragment or RecycledViewPool).
+                        final WeakReference<TextView> ref = new WeakReference<>(textView);
+                        MAIN.postDelayed(() -> {
+                            TextView tv = ref.get();
+                            if (tv != null && !tv.isAttachedToWindow()) {
+                                forget(tv);
+                            }
+                        }, DETACH_FORGET_DELAY_MS);
                     } catch (Throwable ignored) {}
                 }
             };
@@ -111,8 +145,14 @@ public final class EmoteSupport {
         try {
             String normalized = normalizeChannelId(channelId);
             if (normalized != null) {
+                boolean switched = !normalized.equals(lastRoomId);
                 lastRoomId = normalized;
                 lastRoomName = channelName;
+                if (switched) {
+                    MAIN.post(() -> clearPreviousChannelBindings(normalized));
+                    DeletedMessagesSupport.clearCache();
+                    MentionSupport.clearAll();
+                }
                 android.content.Context context = Utils.getContext();
                 if (context != null) {
                     EmoteAutocomplete.startActivityDiscovery(context);
@@ -122,6 +162,53 @@ public final class EmoteSupport {
                 EmoteAutocomplete.refreshAll();
             }
         } catch (Throwable ignored) {}
+    }
+
+    public static void trimDetached() {
+        MAIN.post(() -> {
+            List<TextView> toForget = new ArrayList<>();
+            synchronized (LOCK) {
+                Iterator<Map.Entry<TextView, BoundMessage>> it = BOUND_MESSAGES.entrySet().iterator();
+                while (it.hasNext()) {
+                    TextView tv = it.next().getKey();
+                    if (tv == null || !tv.isAttachedToWindow()) {
+                        it.remove();
+                        if (tv != null) toForget.add(tv);
+                    }
+                }
+            }
+            for (TextView tv : toForget) {
+                try {
+                    stopAnimations(tv.getText());
+                    MentionSupport.forget(tv);
+                    tv.removeOnAttachStateChangeListener(VIEW_LIFECYCLE);
+                } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    private static void clearPreviousChannelBindings(String activeChannelId) {
+        List<TextView> staleViews = new ArrayList<>();
+        synchronized (LOCK) {
+            Iterator<Map.Entry<TextView, BoundMessage>> it = BOUND_MESSAGES.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<TextView, BoundMessage> entry = it.next();
+                TextView tv = entry.getKey();
+                BoundMessage msg = entry.getValue();
+                if (tv == null || !tv.isAttachedToWindow()
+                        || (msg != null && msg.channelId != null && !msg.channelId.equals(activeChannelId))) {
+                    it.remove();
+                    if (tv != null) staleViews.add(tv);
+                }
+            }
+        }
+        for (TextView tv : staleViews) {
+            try {
+                stopAnimations(tv.getText());
+                MentionSupport.forget(tv);
+                tv.removeOnAttachStateChangeListener(VIEW_LIFECYCLE);
+            } catch (Throwable ignored) {}
+        }
     }
 
     static EmoteCatalog pickerCatalog() { return CATALOG; }
@@ -388,22 +475,41 @@ public final class EmoteSupport {
         return EXISTING_TIMESTAMP_PATTERN.matcher(text).matches();
     }
 
+    private static final class TimestampPath {
+        final Field[] path;
+        final boolean usesChatMessages;
+
+        TimestampPath(Field[] path, boolean usesChatMessages) {
+            this.path = path;
+            this.usesChatMessages = usesChatMessages;
+        }
+
+        Object read(Object root) throws IllegalAccessException {
+            Object cur = root;
+            for (Field f : path) {
+                if (cur == null) return null;
+                cur = f.get(cur);
+            }
+            if (cur == null) return null;
+            return usesChatMessages ? ChatMessages.timestamp(cur) : cur;
+        }
+    }
+
     private static String extractTimestamp(Object model) {
         if (model == null) return null;
         Class<?> type = model.getClass();
         Object accessor = TIMESTAMP_ACCESSORS.get(type);
+        if (accessor == NO_TIMESTAMP_ACCESSOR) {
+            return null;
+        }
         if (accessor instanceof Method m) {
             try { return formatTimestampValue(m.invoke(model)); } catch (Throwable ignored) { return null; }
         }
         if (accessor instanceof Field f) {
             try { return formatTimestampValue(f.get(model)); } catch (Throwable ignored) { return null; }
         }
-        if (accessor == TIMESTAMP_REGEX_FALLBACK) {
-            try {
-                Matcher matcher = TIMESTAMP_TEXT.matcher(String.valueOf(model));
-                if (matcher.find()) return formatTimestampValue(matcher.group(1).trim());
-            } catch (Throwable ignored) {}
-            return null;
+        if (accessor instanceof TimestampPath tp) {
+            try { return formatTimestampValue(tp.read(model)); } catch (Throwable ignored) { return null; }
         }
 
         for (String name : TIMESTAMP_MEMBERS) {
@@ -428,12 +534,118 @@ public final class EmoteSupport {
                 }
             } catch (Throwable ignored) {}
         }
-        TIMESTAMP_ACCESSORS.putIfAbsent(type, TIMESTAMP_REGEX_FALLBACK);
+
+        // Fast structural discovery via ChatMessages.timestamp(messageInfo) at depth 0..3.
+        ArrayList<Field> infoPath = new ArrayList<>(3);
+        Long directTs = findChatMessageInfoTimestamp(model, 3, new IdentityHashMap<>(), infoPath);
+        if (directTs != null) {
+            String formatted = formatTimestampValue(directTs);
+            if (formatted != null) {
+                TIMESTAMP_ACCESSORS.putIfAbsent(type, new TimestampPath(infoPath.toArray(new Field[0]), true));
+                return formatted;
+            }
+        }
+
+        // One-time-only string parse per concrete model class to locate an obfuscated Long/long field.
         try {
             Matcher matcher = TIMESTAMP_TEXT.matcher(String.valueOf(model));
-            if (matcher.find()) return formatTimestampValue(matcher.group(1).trim());
+            if (matcher.find()) {
+                String rawMatch = matcher.group(1).trim();
+                String formatted = formatTimestampValue(rawMatch);
+                if (formatted != null) {
+                    ArrayList<Field> fieldPath = new ArrayList<>(3);
+                    if (findMatchingTimestampField(model, formatted, 3, new IdentityHashMap<>(), fieldPath)) {
+                        TIMESTAMP_ACCESSORS.putIfAbsent(type,
+                                new TimestampPath(fieldPath.toArray(new Field[0]), false));
+                    } else {
+                        TIMESTAMP_ACCESSORS.putIfAbsent(type, NO_TIMESTAMP_ACCESSOR);
+                    }
+                    return formatted;
+                }
+            }
         } catch (Throwable ignored) {}
+
+        TIMESTAMP_ACCESSORS.putIfAbsent(type, NO_TIMESTAMP_ACCESSOR);
         return null;
+    }
+
+    private static Long findChatMessageInfoTimestamp(
+            Object cur, int depth, Map<Object, Boolean> seen, List<Field> path) {
+        if (cur == null || seen.put(cur, Boolean.TRUE) != null) return null;
+        try {
+            Long ts = ChatMessages.timestamp(cur);
+            if (ts != null && ts > 0L) return ts;
+        } catch (Throwable ignored) {}
+        if (depth <= 0) return null;
+
+        for (Class<?> c = cur.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            Field[] fields;
+            try { fields = c.getDeclaredFields(); } catch (Throwable ignored) { continue; }
+            for (Field f : fields) {
+                try {
+                    if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()
+                            || f.getType().isArray() || f.getType() == String.class
+                            || List.class.isAssignableFrom(f.getType())
+                            || Map.class.isAssignableFrom(f.getType())) {
+                        continue;
+                    }
+                    f.setAccessible(true);
+                    Object child = f.get(cur);
+                    if (child == null) continue;
+                    path.add(f);
+                    Long found = findChatMessageInfoTimestamp(child, depth - 1, seen, path);
+                    if (found != null) return found;
+                    path.remove(path.size() - 1);
+                } catch (Throwable ignored) {
+                    if (!path.isEmpty()) path.remove(path.size() - 1);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static boolean findMatchingTimestampField(
+            Object cur, String expectedFormatted, int depth, Map<Object, Boolean> seen, List<Field> path) {
+        if (cur == null || depth <= 0 || seen.put(cur, Boolean.TRUE) != null) return false;
+        for (Class<?> c = cur.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            Field[] fields;
+            try { fields = c.getDeclaredFields(); } catch (Throwable ignored) { continue; }
+            for (Field f : fields) {
+                try {
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    Class<?> ft = f.getType();
+                    if (ft == long.class || ft == Long.class) {
+                        f.setAccessible(true);
+                        Object val = f.get(cur);
+                        if (expectedFormatted.equals(formatTimestampValue(val))) {
+                            path.add(f);
+                            return true;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            for (Field f : fields) {
+                try {
+                    if (Modifier.isStatic(f.getModifiers()) || f.getType().isPrimitive()
+                            || f.getType().isArray() || f.getType() == String.class
+                            || List.class.isAssignableFrom(f.getType())
+                            || Map.class.isAssignableFrom(f.getType())) {
+                        continue;
+                    }
+                    f.setAccessible(true);
+                    Object child = f.get(cur);
+                    if (child == null) continue;
+                    path.add(f);
+                    if (findMatchingTimestampField(child, expectedFormatted, depth - 1, seen, path)) {
+                        return true;
+                    }
+                    path.remove(path.size() - 1);
+                } catch (Throwable ignored) {
+                    if (!path.isEmpty()) path.remove(path.size() - 1);
+                }
+            }
+        }
+        return false;
     }
 
     private static String formatTimestampValue(Object value) {
@@ -489,6 +701,8 @@ public final class EmoteSupport {
         SpannableStringBuilder builder = null;
         Set<String> pendingImages = null;
         Map<String, Emote> missingImages = null;
+        boolean flood = ChatFlow.level() >= ChatFlow.FLOOD;
+        int rowEmotesRendered = 0;
         int length = original.length();
         int index = 0;
         boolean hasTapPreview = false;
@@ -504,23 +718,44 @@ public final class EmoteSupport {
             if (start == end || hasReplacementSpan(original, existingSpans, start, end)) {
                 continue;
             }
+            if (flood && rowEmotesRendered >= FLOOD_MAX_EMOTES_PER_ROW) {
+                break;
+            }
 
             String token = original.subSequence(start, end).toString();
             Emote emote = CATALOG.find(message.channelId, token);
             if (emote == null) {
                 continue;
             }
+
+            if (flood) {
+                long bucket = SystemClock.uptimeMillis() >> 4;
+                if (bucket != currentFloodBucket) {
+                    currentFloodBucket = bucket;
+                    currentFloodSpentNs = 0L;
+                } else if (currentFloodSpentNs >= FLOOD_FRAME_BUDGET_NS) {
+                    break;
+                }
+            }
+
+            long t0 = flood ? System.nanoTime() : 0L;
             android.graphics.drawable.Drawable drawable =
                     IMAGES.createDrawable(textView.getResources(), emote);
+            if (flood) {
+                currentFloodSpentNs += Math.max(0L, System.nanoTime() - t0);
+            }
             if (drawable == null) {
-                if (pendingImages == null) {
-                    pendingImages = new HashSet<>();
-                    missingImages = new LinkedHashMap<>();
+                if (!flood) {
+                    if (pendingImages == null) {
+                        pendingImages = new HashSet<>();
+                        missingImages = new LinkedHashMap<>();
+                    }
+                    pendingImages.add(emote.url);
+                    missingImages.put(emote.url, emote);
                 }
-                pendingImages.add(emote.url);
-                missingImages.put(emote.url, emote);
                 continue;
             }
+            rowEmotesRendered++;
 
             if (DeletedMessagesSupport.isGreyDeletedMessage(original)) {
                 DeletedMessagesSupport.applyGrayFilter(drawable);
