@@ -14,7 +14,9 @@ import app.morphe.extension.channelpoints.ChannelPoints;
 import app.morphe.extension.multistream.AdBypassOverlayPlayer;
 import app.morphe.extension.player.BackgroundAudioPlayer;
 import app.morphe.extension.player.NetworkQualityManager;
+import app.morphe.extension.reload.NativeReloadHost;
 import app.morphe.extension.settings.Settings;
+import io.github.bakwudo.uyu.extension.danmaku.DanmakuPatch;
 
 /**
  * Blocks ads on the device (docs/design.md chapter 6):
@@ -64,26 +66,91 @@ public final class BlockAdsPatch {
         }
     }
 
-    /** Resumes Twitch's native player after exiting Audio-Only background playback. */
+    /** Resumes Twitch's native player at the live edge after exiting Audio-Only background playback. */
     public static void resumeNativePlayback() {
         nativePlaybackSuppressed = false;
+        triggerNativeResumeOnce(true);
+
+        // Follow-up checks in case Twitch's presenter was still transitioning from background/pause.
+        mainHandler.postDelayed(() -> {
+            if (nativePlaybackSuppressed || BackgroundAudioPlayer.isActive()) return;
+            String state = DanmakuPatch.getLastPlayerStateName();
+            if (!"PLAYING".equals(state)) {
+                triggerNativeResumeOnce(true);
+                clickPlayControlsFallback();
+            }
+        }, 250L);
+        mainHandler.postDelayed(() -> {
+            if (nativePlaybackSuppressed || BackgroundAudioPlayer.isActive()) return;
+            String state = DanmakuPatch.getLastPlayerStateName();
+            if ("PAUSED".equals(state) || "STOPPED".equals(state)) {
+                triggerNativeResumeOnce(false);
+                clickPlayControlsFallback();
+            }
+        }, 700L);
+    }
+
+    private static void triggerNativeResumeOnce(boolean preferLiveReload) {
         Object eventPlayer = lastEventPlayer.get();
         Object ivsPlayer = lastIvsMediaPlayer.get();
+        boolean reloaded = false;
         if (eventPlayer != null) {
             try { PlayerEvents.setMuted(eventPlayer, false); } catch (Throwable ignored) {}
-            invokeNoArg(eventPlayer, "play");
+            if (preferLiveReload && eventPlayer instanceof NativeReloadHost reloadHost) {
+                try {
+                    if (reloadHost.reloadIdentity() != null) {
+                        reloaded = reloadHost.reloadNativeStream();
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (!reloaded) {
+                invokeNoArg(eventPlayer, "start");
+                invokeNoArg(eventPlayer, "play");
+            }
         }
         if (ivsPlayer != null) {
             invokeFloatArg(ivsPlayer, "setVolume", 1f);
-            invokeNoArg(ivsPlayer, "play");
+            if (!reloaded) {
+                invokeNoArg(ivsPlayer, "play");
+            }
         }
     }
 
-    private static void invokeNoArg(Object target, String name) {
+    private static void clickPlayControlsFallback() {
         try {
-            Method m = target.getClass().getMethod(name);
-            m.invoke(target);
+            android.app.Activity act = Utils.getCurrentActivity();
+            if (act == null || act.getWindow() == null) return;
+            View decor = act.getWindow().getDecorView();
+            if (decor == null) return;
+            String[] playIds = {"twitchpatches_reload_button", "play_pause_wrapper", "pause_play_button", "play_button"};
+            for (String name : playIds) {
+                int id = Utils.getResourceId(act, name, "id");
+                if (id == 0) continue;
+                View btn = decor.findViewById(id);
+                if (btn != null && btn.isAttachedToWindow() && btn.isEnabled()) {
+                    if ("twitchpatches_reload_button".equals(name)) {
+                        if (btn.performClick()) return;
+                    } else if ("PAUSED".equals(DanmakuPatch.getLastPlayerStateName())) {
+                        if (btn.performClick()) return;
+                    }
+                }
+            }
         } catch (Throwable ignored) {}
+    }
+
+    private static void invokeNoArg(Object target, String name) {
+        if (target == null) return;
+        for (Class<?> c = target.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                Method m = c.getDeclaredMethod(name);
+                m.setAccessible(true);
+                m.invoke(target);
+                return;
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable ignored) {
+                return;
+            }
+        }
     }
 
     private static void invokeFloatArg(Object target, String name, float value) {

@@ -18,6 +18,7 @@ import io.github.bakwudo.uyu.extension.settings.Settings;
 public final class DanmakuPatch {
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static volatile WeakReference<DanmakuOverlay> currentOverlay = new WeakReference<>(null);
+    private static volatile String lastPlayerStateName = "";
 
     private DanmakuPatch() {}
 
@@ -55,11 +56,16 @@ public final class DanmakuPatch {
         }
     }
 
+    public static String getLastPlayerStateName() {
+        return lastPlayerStateName;
+    }
+
     public static void onPlayerStateChanged(Object playerViewDelegate, Enum<?> state) {
         WatchTimeTracker.onPlayerState(state);
         try {
             if (state == null) return;
             String name = state.name();
+            lastPlayerStateName = name;
             boolean paused;
             if (name.equals("PLAYING")) {
                 paused = false;

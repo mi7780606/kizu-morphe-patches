@@ -19,6 +19,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.util.Rational;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -89,6 +90,8 @@ public final class BackgroundAudioPlayer {
     private static WeakReference<TextView> curtainStatusRef = new WeakReference<>(null);
     private static WeakReference<TextView> curtainPauseBtnRef = new WeakReference<>(null);
     private static WeakReference<Activity> hostActivityRef = new WeakReference<>(null);
+    private static volatile PictureInPictureParams lastAutoEnterPipParams;
+    private static volatile boolean hadDisabledPip;
 
     private static final Runnable POLL_RUNNABLE = BackgroundAudioPlayer::pollIvsState;
 
@@ -151,6 +154,13 @@ public final class BackgroundAudioPlayer {
 
     public static void setPictureInPictureParams(Activity activity, PictureInPictureParams params) {
         if (activity == null) return;
+        if (!active && params != null && Build.VERSION.SDK_INT >= 31) {
+            try {
+                if (params.isAutoEnterEnabled()) {
+                    lastAutoEnterPipParams = params;
+                }
+            } catch (Throwable ignored) {}
+        }
         if (Boolean.TRUE.equals(IN_PIP_CALL.get())) return;
         IN_PIP_CALL.set(Boolean.TRUE);
         try {
@@ -173,9 +183,49 @@ public final class BackgroundAudioPlayer {
         if (Boolean.TRUE.equals(IN_PIP_CALL.get())) return;
         IN_PIP_CALL.set(Boolean.TRUE);
         try {
+            hadDisabledPip = true;
             activity.setPictureInPictureParams(new PictureInPictureParams.Builder()
                     .setAutoEnterEnabled(false)
                     .build());
+        } catch (Throwable ignored) {
+        } finally {
+            IN_PIP_CALL.remove();
+        }
+    }
+
+    public static void onActivityResumed(Activity activity) {
+        if (activity == null) return;
+        if (active) {
+            disableAutoPipOnActivity(activity);
+        } else if (hadDisabledPip) {
+            hostActivityRef = new WeakReference<>(activity);
+            MAIN.postDelayed(() -> {
+                if (!active && "PLAYING".equals(io.github.bakwudo.uyu.extension.danmaku.DanmakuPatch.getLastPlayerStateName())) {
+                    restoreAutoPipOnActivity();
+                }
+            }, 300L);
+        }
+    }
+
+    private static void restoreAutoPipOnActivity() {
+        if (active || Build.VERSION.SDK_INT < 31) return;
+        Activity activity = hostActivityRef.get();
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            activity = Utils.getCurrentActivity();
+        }
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (Boolean.TRUE.equals(IN_PIP_CALL.get())) return;
+        IN_PIP_CALL.set(Boolean.TRUE);
+        try {
+            PictureInPictureParams saved = lastAutoEnterPipParams;
+            PictureInPictureParams toApply = saved != null
+                    ? saved
+                    : new PictureInPictureParams.Builder()
+                            .setAspectRatio(new Rational(16, 9))
+                            .setAutoEnterEnabled(true)
+                            .build();
+            activity.setPictureInPictureParams(toApply);
+            hadDisabledPip = false;
         } catch (Throwable ignored) {
         } finally {
             IN_PIP_CALL.remove();
@@ -303,6 +353,9 @@ public final class BackgroundAudioPlayer {
             BackgroundAudioService.stopService(Utils.getContext());
             if (resumeNative) {
                 try { BlockAdsPatch.resumeNativePlayback(); } catch (Throwable ignored) {}
+                restoreAutoPipOnActivity();
+                MAIN.postDelayed(BackgroundAudioPlayer::restoreAutoPipOnActivity, 350L);
+                MAIN.postDelayed(BackgroundAudioPlayer::restoreAutoPipOnActivity, 900L);
             } else {
                 try { BlockAdsPatch.setNativePlaybackSuppressed(false); } catch (Throwable ignored) {}
             }
