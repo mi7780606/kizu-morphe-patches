@@ -27,7 +27,7 @@ import app.morphe.extension.settings.Settings;
  * Twitch GQL + Usher helpers for multi-stream playback, followed live listing, and user login
  * resolution. Uses the logged-in user's OAuth token via {@link KizuRuntime#readAuthToken(Context)}.
  */
-final class MultiStreamApi {
+public final class MultiStreamApi {
     private static final String TAG = "KizuMultiApi";
     private static final String GQL_URL = "https://gql.twitch.tv/gql";
     private static final String VALIDATE_URL = "https://id.twitch.tv/oauth2/validate";
@@ -184,6 +184,83 @@ final class MultiStreamApi {
             Log.e(TAG, "fetchStreamUri failed for " + login, t);
             return new StreamLoadResult(null, null, null, "ストリーム取得エラー");
         }
+    }
+
+    /**
+     * Fetches the live stream's direct HTTPS {@code audio_only} media playlist URI for PiP-free
+     * background audio playback (zero video bytes downloaded/decoded). Falls back to the master
+     * usher playlist URI if no explicit {@code audio_only} variant is listed.
+     */
+    public static Uri fetchAudioOnlyPlaylistUri(Context context, String rawLogin) {
+        if (rawLogin == null) return null;
+        String login = rawLogin.trim().toLowerCase(Locale.ROOT);
+        if (login.isEmpty()) return null;
+        try {
+            String playerType = Settings.ADS_EMBED_PLAYER_TYPE.get() ? "embed" : "mobile_player";
+            Uri masterUri = fetchPrimaryUsherUri(context, login, playerType);
+            if (masterUri == null) {
+                masterUri = fetchBackupUsherUri(login, "embed");
+            }
+            if (masterUri == null) return null;
+
+            if (Settings.BLOCK_ADS.get() && !StreamProxy.isAdFreeStream(masterUri, login)
+                    && StreamProxy.hasExternalProxyConfigured()) {
+                Uri proxied = StreamProxy.resolveForMultiView(masterUri);
+                if (proxied != null) masterUri = proxied;
+            }
+
+            Uri extracted = extractAudioOnlyVariantUri(masterUri);
+            return extracted != null ? extracted : masterUri;
+        } catch (Throwable t) {
+            Log.w(TAG, "fetchAudioOnlyPlaylistUri failed for " + login + ": " + t.getMessage());
+            return null;
+        }
+    }
+
+    private static Uri extractAudioOnlyVariantUri(Uri masterUri) {
+        if (masterUri == null) return null;
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(masterUri.toString()).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(READ_TIMEOUT_MS);
+            conn.setInstanceFollowRedirects(true);
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            if (conn.getResponseCode() != 200) return null;
+
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (InputStream in = conn.getInputStream()) {
+                byte[] buf = new byte[4096];
+                int n;
+                int total = 0;
+                while ((n = in.read(buf)) > 0 && total < 256 * 1024) {
+                    out.write(buf, 0, n);
+                    total += n;
+                }
+            }
+            String m3u8 = out.toString(StandardCharsets.UTF_8.name());
+            String[] lines = m3u8.split("\r?\n");
+            boolean nextIsAudioOnly = false;
+            for (String rawLine : lines) {
+                String line = rawLine.trim();
+                if (line.isEmpty()) continue;
+                if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                    String lower = line.toLowerCase(Locale.ROOT);
+                    nextIsAudioOnly = lower.contains("video=\"audio_only\"")
+                            || lower.contains("audio_only");
+                } else if (!line.startsWith("#")) {
+                    if (nextIsAudioOnly && (line.startsWith("https://") || line.startsWith("http://"))) {
+                        return Uri.parse(line);
+                    }
+                    nextIsAudioOnly = false;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
     }
 
     /**

@@ -12,6 +12,7 @@ import java.util.Locale;
 import app.morphe.extension.Utils;
 import app.morphe.extension.channelpoints.ChannelPoints;
 import app.morphe.extension.multistream.AdBypassOverlayPlayer;
+import app.morphe.extension.player.BackgroundAudioPlayer;
 import app.morphe.extension.player.NetworkQualityManager;
 import app.morphe.extension.settings.Settings;
 
@@ -60,6 +61,21 @@ public final class BlockAdsPatch {
                 invokeFloatArg(ivsPlayer, "setVolume", 0f);
                 invokeNoArg(ivsPlayer, "pause");
             }
+        }
+    }
+
+    /** Resumes Twitch's native player after exiting Audio-Only background playback. */
+    public static void resumeNativePlayback() {
+        nativePlaybackSuppressed = false;
+        Object eventPlayer = lastEventPlayer.get();
+        Object ivsPlayer = lastIvsMediaPlayer.get();
+        if (eventPlayer != null) {
+            try { PlayerEvents.setMuted(eventPlayer, false); } catch (Throwable ignored) {}
+            invokeNoArg(eventPlayer, "play");
+        }
+        if (ivsPlayer != null) {
+            invokeFloatArg(ivsPlayer, "setVolume", 1f);
+            invokeNoArg(ivsPlayer, "play");
         }
     }
 
@@ -273,7 +289,7 @@ public final class BlockAdsPatch {
     }
 
     /** Returns the currently playing live channel login, or {@code null} for VODs / unknown streams. */
-    static String getCurrentLiveChannelLogin() {
+    public static String getCurrentLiveChannelLogin() {
         if (!lastStreamIsLive) return null;
         String recorded = lastLiveChannelLogin;
         if (recorded != null && !recorded.isEmpty()) return recorded;
@@ -289,6 +305,7 @@ public final class BlockAdsPatch {
             if (lowerPath.contains("/vod/")) {
                 lastStreamIsLive = false;
                 lastLiveChannelLogin = null;
+                try { BackgroundAudioPlayer.onNativeStreamChanged(null); } catch (Throwable ignored) {}
                 if (fromPreload) {
                     try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
                 }
@@ -308,8 +325,11 @@ public final class BlockAdsPatch {
                 String prev = lastLiveChannelLogin;
                 lastLiveChannelLogin = extracted;
                 lastStreamIsLive = true;
-                if (fromPreload && prev != null && !prev.equals(extracted)) {
-                    try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
+                if (prev != null && !prev.equals(extracted)) {
+                    try { BackgroundAudioPlayer.onNativeStreamChanged(extracted); } catch (Throwable ignored) {}
+                    if (fromPreload) {
+                        try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
+                    }
                 }
             }
         } catch (Throwable ignored) {}

@@ -45,6 +45,7 @@ import io.github.bakwudo.uyu.extension.Utils;
  * tinted controls, icons, and snackbars across all extension modules.
  */
 public final class TwitchUi {
+    public static final String TAG_KIZU_OWN_DIALOG = "kizu_own_dialog_root";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final DecelerateInterpolator DECEL = new DecelerateInterpolator();
 
@@ -74,6 +75,7 @@ public final class TwitchUi {
      */
     public static void prepareBottomSheet(Dialog dialog, Context context, View sheetRoot) {
         if (dialog == null || context == null || sheetRoot == null) return;
+        sheetRoot.setTag(TAG_KIZU_OWN_DIALOG);
         sheetRoot.setBackground(sheetBackground(context, 16f));
 
         dialog.setOnShowListener(shown -> {
@@ -323,6 +325,7 @@ public final class TwitchUi {
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
 
         LinearLayout card = new LinearLayout(context);
+        card.setTag(TAG_KIZU_OWN_DIALOG);
         card.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(context, 18f);
         card.setPadding(pad, dp(context, 16f), pad, dp(context, 12f));

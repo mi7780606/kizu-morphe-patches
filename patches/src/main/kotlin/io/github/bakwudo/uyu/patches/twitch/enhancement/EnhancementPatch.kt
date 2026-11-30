@@ -6,6 +6,7 @@ import io.github.bakwudo.uyu.patches.twitch.playergestures.preventSwipeToPortrai
 import io.github.bakwudo.uyu.patches.twitch.ads.blockAdsPatch
 import io.github.bakwudo.uyu.patches.twitch.channelpoints.autoClaimChannelPointsPatch
 import io.github.bakwudo.uyu.patches.twitch.appearance.hidePromotionsPatch
+import io.github.bakwudo.uyu.patches.twitch.appearance.playerMenuAndAudioPatch
 import io.github.bakwudo.uyu.patches.twitch.appearance.playerOverlayUiPatch
 import io.github.bakwudo.uyu.patches.twitch.reload.installReloadStream
 import io.github.bakwudo.uyu.patches.twitch.reload.nativeReloadPatch
@@ -38,6 +39,7 @@ val twitchEnhancementPatch = bytecodePatch(
         blockAdsPatch,
         autoClaimChannelPointsPatch,
         hidePromotionsPatch,
+        playerMenuAndAudioPatch,
         playerOverlayUiPatch,
         nativeReloadPatch,
         showDeletedMessagesPatch,

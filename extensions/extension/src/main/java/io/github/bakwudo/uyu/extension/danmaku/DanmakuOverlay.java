@@ -129,7 +129,7 @@ final class DanmakuOverlay {
         audioOnlyButton.setVisibility(View.INVISIBLE);
         audioOnlyButton.setOnClickListener(v -> {
             try {
-                app.morphe.extension.appearance.PlayerOptionsMenuSupport.toggleBackgroundAudio(v);
+                app.morphe.extension.player.BackgroundAudioPlayer.toggle(v);
             } catch (Throwable t) {
                 Utils.logError("Kizu: background audio toggle failed", t);
             }
@@ -175,7 +175,7 @@ final class DanmakuOverlay {
         danmaku.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View view) {
                 Setting.addChangeListener(settingsListener);
-                app.morphe.extension.player.NetworkQualityManager.addAudioOnlyListener(audioOnlyListener);
+                app.morphe.extension.player.BackgroundAudioPlayer.addStateListener(audioOnlyListener);
                 attachControlsObserver();
                 syncAudioOnlyState();
                 update();
@@ -183,14 +183,14 @@ final class DanmakuOverlay {
             @Override public void onViewDetachedFromWindow(View view) {
                 active = false;
                 Setting.removeChangeListener(settingsListener);
-                app.morphe.extension.player.NetworkQualityManager.removeAudioOnlyListener(audioOnlyListener);
+                app.morphe.extension.player.BackgroundAudioPlayer.removeStateListener(audioOnlyListener);
                 detachControlsObserver();
                 quickSettings.dismiss();
             }
         });
         if (danmaku.isAttachedToWindow()) {
             Setting.addChangeListener(settingsListener);
-            app.morphe.extension.player.NetworkQualityManager.addAudioOnlyListener(audioOnlyListener);
+            app.morphe.extension.player.BackgroundAudioPlayer.addStateListener(audioOnlyListener);
             attachControlsObserver();
             syncAudioOnlyState();
             active = isShown();
@@ -239,7 +239,7 @@ final class DanmakuOverlay {
     }
 
     private void syncAudioOnlyState() {
-        boolean audioOnly = app.morphe.extension.player.NetworkQualityManager.isNativeAudioOnlyActive();
+        boolean audioOnly = app.morphe.extension.player.BackgroundAudioPlayer.isActive();
         lastAudioOnlyActive = audioOnly;
         audioOnlyIcon.setActive(audioOnly);
         audioOnlyButton.setImageTintList(audioOnly ? audioOnlyActiveTint : defaultButtonTint);
@@ -319,7 +319,7 @@ final class DanmakuOverlay {
             float controlsAlpha = controlsShown ? resolveControlsAlpha(backButton) : 0f;
             boolean audioOnlyButtonEnabled = KizuSettings.AUDIO_ONLY_BUTTON.get();
             boolean multiButtonEnabled = KizuSettings.MULTI_STREAM_BUTTON.get();
-            boolean audioOnlyActive = app.morphe.extension.player.NetworkQualityManager.isNativeAudioOnlyActive();
+            boolean audioOnlyActive = app.morphe.extension.player.BackgroundAudioPlayer.isActive();
             int anchorLeft = controlsShown ? computeAnchorLeft() : lastAnchorLeft;
             if (controlsShown != lastControlsShown
                     || controlsAlpha != lastControlsAlpha
@@ -417,7 +417,12 @@ final class DanmakuOverlay {
             if (id == 0) continue;
             View view = controls.findViewById(id);
             if (view == null) continue;
-            if (id == settingsButtonId) template = view;
+            if (id == settingsButtonId) {
+                template = view;
+                try {
+                    app.morphe.extension.appearance.PlayerOptionsMenuSupport.ensureGearHooked(view);
+                } catch (Throwable ignored) {}
+            }
             if (isSkippedHiddenTopButton(id) || !view.isShown() || view.getWidth() <= 0) continue;
             buttonRect.set(0, 0, view.getWidth(), view.getHeight());
             controls.offsetDescendantRectToMyCoords(view, buttonRect);
