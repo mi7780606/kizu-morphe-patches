@@ -18,6 +18,7 @@ import app.morphe.extension.appearance.HiddenView;
 import app.morphe.extension.appearance.HypeTrainHider;
 import app.morphe.extension.appearance.KizuRecommended;
 import app.morphe.extension.appearance.KizuUiTweaks;
+import app.morphe.extension.appearance.PlayerOptionsMenuSupport;
 import app.morphe.extension.channelpoints.ChannelPoints;
 import app.morphe.extension.channelpoints.PredictionBetter;
 import app.morphe.extension.multistream.MultiStreamManager;
@@ -61,6 +62,7 @@ public final class Utils {
                     try { HiddenView.recheckAll(); } catch (Throwable ignored) {}
                     try { MultiStreamManager.onActivityResumed(activity); } catch (Throwable ignored) {}
                     try { NetworkQualityManager.onActivityResumed(); } catch (Throwable ignored) {}
+                    try { PlayerOptionsMenuSupport.onActivityResumed(activity); } catch (Throwable ignored) {}
                 }
                 @Override public void onActivityPaused(Activity activity) {
                     try { MultiStreamManager.onActivityPaused(activity); } catch (Throwable ignored) {}

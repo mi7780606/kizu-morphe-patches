@@ -1,5 +1,6 @@
 package io.github.bakwudo.uyu.patches.twitch.appearance
 
+import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.BytecodePatchContext
@@ -11,6 +12,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
 import io.github.bakwudo.uyu.patches.twitch.shared.EXTENSION_PACKAGE
 import io.github.bakwudo.uyu.patches.twitch.shared.sharedExtensionPatch
@@ -79,7 +81,41 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
 
     execute {
         hookDirectDialogSubclasses()
+        hookComposePlayerSettingsControls()
         hookPictureInPictureCalls()
+    }
+}
+
+private fun BytecodePatchContext.hookComposePlayerSettingsControls() {
+    val targets = mutableListOf<Pair<String, String>>()
+    classDefForEach { classDef ->
+        if (classDef.type.startsWith("Lapp/morphe/extension/") ||
+            classDef.type.startsWith("Lio/github/bakwudo/uyu/extension/")
+        ) {
+            return@classDefForEach
+        }
+        classDef.methods.forEach { method ->
+            val impl = method.implementation ?: return@forEach
+            val hasSettingStr = impl.instructions.any { insn ->
+                val str = ((insn as? ReferenceInstruction)?.reference as? StringReference)?.string
+                str == "player_settings_button"
+            }
+            if (hasSettingStr) {
+                val sig = "${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
+                targets += classDef.type to sig
+            }
+        }
+    }
+
+    targets.distinct().forEach { (classType, sig) ->
+        val mutableClass = mutableClassDefBy(classType)
+        val method = mutableClass.methods.singleOrNull {
+            "${it.name}(${it.parameterTypes.joinToString("")})${it.returnType}" == sig
+        } ?: return@forEach
+        method.addInstruction(
+            0,
+            "invoke-static {}, $OPTIONS_SUPPORT->onComposeControlsEvent()V",
+        )
     }
 }
 
