@@ -3,6 +3,7 @@ package io.github.bakwudo.uyu.extension.danmaku;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -48,29 +49,33 @@ final class DanmakuOverlay {
     private final DanmakuView danmaku;
     private final ImageView button;
     private final DanmakuToggleIcon icon;
-    private final ImageView settingsButton;
-    private final ImageView chatButton;
+    private final ImageView audioOnlyButton;
+    private final AudioOnlyIcon audioOnlyIcon;
     private final ImageView betButton;
     private final ImageView multiButton;
     private final DanmakuQuickSettings quickSettings;
+    private final ColorStateList audioOnlyActiveTint = ColorStateList.valueOf(0xFFA970FF);
+    private ColorStateList defaultButtonTint = ColorStateList.valueOf(Color.WHITE);
     private final Rect rect = new Rect();
     private final Rect buttonRect = new Rect();
     private final ViewTreeObserver.OnPreDrawListener preDrawSync = this::onControlsPreDraw;
+    private final Runnable audioOnlyListener = this::syncAudioOnlyState;
     private ViewTreeObserver controlsObserver;
     private volatile boolean active;
     private int lastValidOffset = -1;
     private int lastAnchorLeft = -1;
     private boolean lastControlsShown;
     private float lastControlsAlpha = -1f;
-    private boolean lastQuickSettingsEnabled;
+    private boolean lastAudioOnlyButtonEnabled;
     private boolean lastMultiButtonEnabled;
+    private boolean lastAudioOnlyActive;
 
     private final SharedPreferences.OnSharedPreferenceChangeListener settingsListener = (preferences, key) -> {
         if (Settings.DANMAKU_ENABLED.key.equals(key)
                 || Settings.DANMAKU_PORTRAIT.key.equals(key)
                 || Settings.DANMAKU_MINI_PLAYER.key.equals(key)
                 || Settings.DANMAKU_PICTURE_IN_PICTURE.key.equals(key)
-                || KizuSettings.DANMAKU_QUICK_SETTINGS.key.equals(key)
+                || KizuSettings.AUDIO_ONLY_BUTTON.key.equals(key)
                 || KizuSettings.MULTI_STREAM_BUTTON.key.equals(key)
                 || app.morphe.extension.settings.Settings.HIDE_PLAYER_LIVE_SHARE_BUTTON.key.equals(key)
                 || app.morphe.extension.settings.Settings.HIDE_CAST_BUTTON.key.equals(key)
@@ -115,29 +120,21 @@ final class DanmakuOverlay {
         });
         controls.addView(button, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.RIGHT));
 
-        settingsButton = new ImageView(context);
-        settingsButton.setImageDrawable(new DanmakuQuickSettings.Icon(iconSize));
-        settingsButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        settingsButton.setContentDescription("Danmaku settings");
-        settingsButton.setVisibility(View.INVISIBLE);
-        settingsButton.setOnClickListener(v -> quickSettings.toggle());
-        controls.addView(settingsButton, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.RIGHT));
-
-        // チャット設定を開くボタン（チャット欄の三点リーダーの代わり）
-        chatButton = new ImageView(context);
-        int chatIcon = Utils.getResourceId(context, "ic_chat_settings", "drawable");
-        if (chatIcon != 0) chatButton.setImageResource(chatIcon);
-        chatButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        chatButton.setContentDescription("Chat settings");
-        chatButton.setVisibility(View.INVISIBLE);
-        chatButton.setOnClickListener(v -> {
+        // Kizu: バックグラウンド再生（音声のみ）切替ボタン
+        audioOnlyIcon = new AudioOnlyIcon(iconSize);
+        audioOnlyButton = new ImageView(context);
+        audioOnlyButton.setImageDrawable(audioOnlyIcon);
+        audioOnlyButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        audioOnlyButton.setContentDescription("バックグラウンド再生（音声のみ）");
+        audioOnlyButton.setVisibility(View.INVISIBLE);
+        audioOnlyButton.setOnClickListener(v -> {
             try {
-                app.morphe.extension.appearance.KizuHooks.openChatSettings();
+                app.morphe.extension.appearance.PlayerOptionsMenuSupport.toggleBackgroundAudio(v);
             } catch (Throwable t) {
-                Utils.logError("Kizu: chat settings failed", t);
+                Utils.logError("Kizu: background audio toggle failed", t);
             }
         });
-        controls.addView(chatButton, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.RIGHT));
+        controls.addView(audioOnlyButton, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.RIGHT));
 
         // Kizu: 予想に手動で賭ける画面を開くボタン
         betButton = new ImageView(context);
@@ -178,19 +175,24 @@ final class DanmakuOverlay {
         danmaku.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View view) {
                 Setting.addChangeListener(settingsListener);
+                app.morphe.extension.player.NetworkQualityManager.addAudioOnlyListener(audioOnlyListener);
                 attachControlsObserver();
+                syncAudioOnlyState();
                 update();
             }
             @Override public void onViewDetachedFromWindow(View view) {
                 active = false;
                 Setting.removeChangeListener(settingsListener);
+                app.morphe.extension.player.NetworkQualityManager.removeAudioOnlyListener(audioOnlyListener);
                 detachControlsObserver();
                 quickSettings.dismiss();
             }
         });
         if (danmaku.isAttachedToWindow()) {
             Setting.addChangeListener(settingsListener);
+            app.morphe.extension.player.NetworkQualityManager.addAudioOnlyListener(audioOnlyListener);
             attachControlsObserver();
+            syncAudioOnlyState();
             active = isShown();
         }
     }
@@ -225,7 +227,22 @@ final class DanmakuOverlay {
             Utils.logInfo("Danmaku: video container not found");
             return null;
         }
+        try {
+            app.morphe.extension.appearance.PlayerOptionsMenuSupport.onTheatreAttached(theatreRoot, controlsLayout);
+        } catch (Throwable ignored) {}
         return new DanmakuOverlay(playerLayout, video, controlsLayout);
+    }
+
+    void openQuickSettings() {
+        if (!danmaku.isAttachedToWindow() || isMiniPlayer()) return;
+        quickSettings.show();
+    }
+
+    private void syncAudioOnlyState() {
+        boolean audioOnly = app.morphe.extension.player.NetworkQualityManager.isNativeAudioOnlyActive();
+        lastAudioOnlyActive = audioOnly;
+        audioOnlyIcon.setActive(audioOnly);
+        audioOnlyButton.setImageTintList(audioOnly ? audioOnlyActiveTint : defaultButtonTint);
     }
 
     boolean isInPlayer(View playerRoot) {
@@ -276,9 +293,10 @@ final class DanmakuOverlay {
         boolean shown = Settings.DANMAKU_ENABLED.get() && available;
         active = shown;
         if (!shown) danmaku.clear();
-        if (!available || !KizuSettings.DANMAKU_QUICK_SETTINGS.get()) quickSettings.dismiss();
+        if (!available || isMiniPlayer()) quickSettings.dismiss();
         danmaku.setVisibility(shown ? View.VISIBLE : View.INVISIBLE);
         icon.setOn(Settings.DANMAKU_ENABLED.get());
+        syncAudioOnlyState();
 
         rect.set(video.getLeft(), video.getTop(), video.getRight(), video.getBottom());
         if (!rect.intersect(0, 0, player.getWidth(), player.getHeight())) rect.setEmpty();
@@ -299,14 +317,16 @@ final class DanmakuOverlay {
             View backButton = backButtonId != 0 ? controls.findViewById(backButtonId) : null;
             boolean controlsShown = backButton != null && backButton.isShown();
             float controlsAlpha = controlsShown ? resolveControlsAlpha(backButton) : 0f;
-            boolean quickSettingsEnabled = KizuSettings.DANMAKU_QUICK_SETTINGS.get();
+            boolean audioOnlyButtonEnabled = KizuSettings.AUDIO_ONLY_BUTTON.get();
             boolean multiButtonEnabled = KizuSettings.MULTI_STREAM_BUTTON.get();
+            boolean audioOnlyActive = app.morphe.extension.player.NetworkQualityManager.isNativeAudioOnlyActive();
             int anchorLeft = controlsShown ? computeAnchorLeft() : lastAnchorLeft;
             if (controlsShown != lastControlsShown
                     || controlsAlpha != lastControlsAlpha
                     || anchorLeft != lastAnchorLeft
-                    || quickSettingsEnabled != lastQuickSettingsEnabled
-                    || multiButtonEnabled != lastMultiButtonEnabled) {
+                    || audioOnlyButtonEnabled != lastAudioOnlyButtonEnabled
+                    || multiButtonEnabled != lastMultiButtonEnabled
+                    || audioOnlyActive != lastAudioOnlyActive) {
                 if (updateButton(isAvailable())) {
                     return false;
                 }
@@ -353,8 +373,7 @@ final class DanmakuOverlay {
 
     private void applyControlsAlpha(float alpha) {
         if (button.getAlpha() != alpha) button.setAlpha(alpha);
-        if (settingsButton.getAlpha() != alpha) settingsButton.setAlpha(alpha);
-        if (chatButton.getAlpha() != alpha) chatButton.setAlpha(alpha);
+        if (audioOnlyButton.getAlpha() != alpha) audioOnlyButton.setAlpha(alpha);
         if (betButton.getAlpha() != alpha) betButton.setAlpha(alpha);
         if (multiButton.getAlpha() != alpha) multiButton.setAlpha(alpha);
     }
@@ -363,23 +382,22 @@ final class DanmakuOverlay {
         attachControlsObserver();
         View backButton = backButtonId != 0 ? controls.findViewById(backButtonId) : null;
         boolean controlsShown = backButton != null && backButton.isShown();
-        boolean quickSettingsEnabled = KizuSettings.DANMAKU_QUICK_SETTINGS.get();
+        boolean audioOnlyButtonEnabled = KizuSettings.AUDIO_ONLY_BUTTON.get();
         boolean multiButtonEnabled = KizuSettings.MULTI_STREAM_BUTTON.get();
         float controlsAlpha = controlsShown ? resolveControlsAlpha(backButton) : 0f;
 
         lastControlsShown = controlsShown;
         lastControlsAlpha = controlsAlpha;
-        lastQuickSettingsEnabled = quickSettingsEnabled;
+        lastAudioOnlyButtonEnabled = audioOnlyButtonEnabled;
         lastMultiButtonEnabled = multiButtonEnabled;
+        syncAudioOnlyState();
 
         boolean visible = controlsShown && available;
-        boolean settingsVisible = visible && quickSettingsEnabled;
-        if (!settingsVisible) quickSettings.dismiss();
 
         if (isMiniPlayer()) {
+            quickSettings.dismiss();
             button.setVisibility(View.GONE);
-            settingsButton.setVisibility(View.GONE);
-            chatButton.setVisibility(View.GONE);
+            audioOnlyButton.setVisibility(View.GONE);
             betButton.setVisibility(View.GONE);
             multiButton.setVisibility(View.GONE);
             return false;
@@ -387,8 +405,7 @@ final class DanmakuOverlay {
 
         if (!controlsShown || controlsAlpha <= 0.05f) {
             button.setVisibility(View.INVISIBLE);
-            settingsButton.setVisibility(View.INVISIBLE);
-            chatButton.setVisibility(View.INVISIBLE);
+            audioOnlyButton.setVisibility(View.INVISIBLE);
             betButton.setVisibility(View.INVISIBLE);
             multiButton.setVisibility(View.INVISIBLE);
             return false;
@@ -413,8 +430,7 @@ final class DanmakuOverlay {
         }
         if (lastValidOffset < 0) {
             button.setVisibility(View.INVISIBLE);
-            settingsButton.setVisibility(View.INVISIBLE);
-            chatButton.setVisibility(View.INVISIBLE);
+            audioOnlyButton.setVisibility(View.INVISIBLE);
             betButton.setVisibility(View.INVISIBLE);
             multiButton.setVisibility(View.INVISIBLE);
             return false;
@@ -431,17 +447,13 @@ final class DanmakuOverlay {
             layoutChanged |= (r & 1) != 0;
             deferredInitial |= (r & 2) != 0;
             offset += size;
-            if (quickSettingsEnabled) {
-                r = layoutButton(settingsButton, template, size, offset);
-                layoutChanged |= (r & 1) != 0;
-                deferredInitial |= (r & 2) != 0;
-                offset += size;
-            }
         }
-        int cr = layoutButton(chatButton, template, size, offset);
-        layoutChanged |= (cr & 1) != 0;
-        deferredInitial |= (cr & 2) != 0;
-        offset += size;
+        if (audioOnlyButtonEnabled) {
+            int ar = layoutButton(audioOnlyButton, template, size, offset);
+            layoutChanged |= (ar & 1) != 0;
+            deferredInitial |= (ar & 2) != 0;
+            offset += size;
+        }
         int br = layoutButton(betButton, template, size, offset);
         layoutChanged |= (br & 1) != 0;
         deferredInitial |= (br & 2) != 0;
@@ -455,14 +467,12 @@ final class DanmakuOverlay {
         applyControlsAlpha(controlsAlpha);
         if (deferredInitial) {
             button.setVisibility(View.INVISIBLE);
-            settingsButton.setVisibility(View.INVISIBLE);
-            chatButton.setVisibility(View.INVISIBLE);
+            audioOnlyButton.setVisibility(View.INVISIBLE);
             betButton.setVisibility(View.INVISIBLE);
             multiButton.setVisibility(View.INVISIBLE);
         } else {
             button.setVisibility(visible ? View.VISIBLE : View.INVISIBLE);
-            settingsButton.setVisibility(settingsVisible ? View.VISIBLE : View.INVISIBLE);
-            chatButton.setVisibility(View.VISIBLE);
+            audioOnlyButton.setVisibility(audioOnlyButtonEnabled ? View.VISIBLE : View.INVISIBLE);
             betButton.setVisibility(View.VISIBLE);
             multiButton.setVisibility(multiButtonEnabled ? View.VISIBLE : View.INVISIBLE);
         }
@@ -480,7 +490,13 @@ final class DanmakuOverlay {
             target.setTag(TAG_STYLED);
             target.setPadding(template.getPaddingLeft(), template.getPaddingTop(),
                     template.getPaddingRight(), template.getPaddingBottom());
-            target.setImageTintList(templateButton.getImageTintList());
+            ColorStateList tplTint = templateButton.getImageTintList();
+            if (tplTint != null) defaultButtonTint = tplTint;
+            if (target == audioOnlyButton) {
+                syncAudioOnlyState();
+            } else {
+                target.setImageTintList(tplTint);
+            }
             Drawable background = template.getBackground();
             if (background != null && background.getConstantState() != null) {
                 target.setBackground(background.getConstantState().newDrawable().mutate());
@@ -550,6 +566,83 @@ final class DanmakuOverlay {
         }
 
         @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); invalidateSelf(); }
+        @Override public void setColorFilter(ColorFilter filter) { paint.setColorFilter(filter); invalidateSelf(); }
+        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+        @Override public int getIntrinsicWidth() { return size; }
+        @Override public int getIntrinsicHeight() { return size; }
+    }
+
+    /** Crisp headphones vector icon for Background Playback (Audio-Only) matching Twitch's overlay style. */
+    private static final class AudioOnlyIcon extends Drawable {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF arcRect = new RectF();
+        private final RectF cupRect = new RectF();
+        private final int size;
+        private ColorStateList tint = ColorStateList.valueOf(Color.WHITE);
+        private int alpha = 255;
+        private boolean active;
+
+        AudioOnlyIcon(int size) {
+            this.size = size;
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        void setActive(boolean active) {
+            if (this.active == active) return;
+            this.active = active;
+            invalidateSelf();
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            Rect b = getBounds();
+            float s = Math.min(b.width(), b.height());
+            if (s <= 0f) return;
+            float cx = b.exactCenterX();
+            float cy = b.exactCenterY();
+            float stroke = Math.max(1.6f, s * 0.09f);
+
+            int color = tint.getColorForState(getState(), tint.getDefaultColor());
+            paint.setColor(color);
+            paint.setAlpha(Color.alpha(color) * alpha / 255);
+
+            // Headband arc
+            float bandRadius = s * 0.34f;
+            float bandCenterY = cy + s * 0.04f;
+            arcRect.set(cx - bandRadius, bandCenterY - bandRadius, cx + bandRadius, bandCenterY + bandRadius);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke);
+            canvas.drawArc(arcRect, 180f, 180f, false, paint);
+
+            // Left & right earcups
+            float cupW = s * 0.17f;
+            float cupH = s * 0.30f;
+            float cupTop = bandCenterY - s * 0.02f;
+            float cupRadius = s * 0.07f;
+            float leftCupX = cx - bandRadius - cupW * 0.15f;
+            float rightCupX = cx + bandRadius - cupW * 0.85f;
+
+            paint.setStyle(active ? Paint.Style.FILL_AND_STROKE : Paint.Style.STROKE);
+            paint.setStrokeWidth(stroke * 0.9f);
+
+            cupRect.set(leftCupX, cupTop, leftCupX + cupW, cupTop + cupH);
+            canvas.drawRoundRect(cupRect, cupRadius, cupRadius, paint);
+
+            cupRect.set(rightCupX, cupTop, rightCupX + cupW, cupTop + cupH);
+            canvas.drawRoundRect(cupRect, cupRadius, cupRadius, paint);
+        }
+
+        @Override public void setTintList(ColorStateList tint) {
+            this.tint = tint == null ? ColorStateList.valueOf(Color.WHITE) : tint;
+            invalidateSelf();
+        }
+        @Override public boolean isStateful() { return tint.isStateful(); }
+        @Override protected boolean onStateChange(int[] state) {
+            invalidateSelf();
+            return tint.isStateful();
+        }
+        @Override public void setAlpha(int alpha) { this.alpha = alpha; invalidateSelf(); }
         @Override public void setColorFilter(ColorFilter filter) { paint.setColorFilter(filter); invalidateSelf(); }
         @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
         @Override public int getIntrinsicWidth() { return size; }

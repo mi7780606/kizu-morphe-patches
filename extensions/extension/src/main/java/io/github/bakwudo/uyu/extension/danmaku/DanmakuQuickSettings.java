@@ -74,7 +74,7 @@ final class DanmakuQuickSettings {
         }
     }
 
-    private void show() {
+    void show() {
         try { build(); } catch (Exception ex) { Utils.logError("Danmaku: failed to show the quick settings", ex); dismiss(); }
     }
 

@@ -1,5 +1,6 @@
 package app.morphe.extension.appearance;
 
+import android.app.Activity;
 import android.content.Context;
 import android.util.Log;
 import android.view.View;
@@ -51,12 +52,37 @@ public final class KizuHooks {
         }
     }
 
-    /** プレイヤーのボタンから呼ぶ。隠した三点リーダーと同じ動き（チャット設定を開く） */
+    /** Remembers Twitch's chat settings button when discovered outside i76.<init>. */
+    public static void rememberChatSettings(View v) {
+        if (v instanceof ImageView iv) {
+            chatSettings = new WeakReference<>(iv);
+        }
+    }
+
+    /** オプション（歯車）メニュー等から呼ぶ。隠した三点リーダーと同じ動き（チャット設定を開く） */
     public static boolean openChatSettings() {
         try {
             ImageView v = chatSettings.get();
-            if (v == null || !v.isAttachedToWindow()) return false;
-            return v.performClick();
+            if (v != null && v.isAttachedToWindow()) {
+                return v.performClick();
+            }
+            Activity act = Utils.getCurrentActivity();
+            if (act != null && act.getWindow() != null) {
+                View decor = act.getWindow().getDecorView();
+                if (decor != null) {
+                    int id = Utils.getResourceId(act, "view_chat_settings", "id");
+                    if (id != 0) {
+                        View found = decor.findViewById(id);
+                        if (found != null && found.isAttachedToWindow()) {
+                            if (found instanceof ImageView iv) {
+                                chatSettings = new WeakReference<>(iv);
+                            }
+                            return found.performClick();
+                        }
+                    }
+                }
+            }
+            return false;
         } catch (Throwable t) {
             Log.e(TAG, "open chat settings failed", t);
             return false;

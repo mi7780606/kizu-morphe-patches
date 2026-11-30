@@ -87,9 +87,9 @@ public class KizuExtraSettingsFragment extends PreferenceFragment {
             addSwitch(screen, KizuSettings.HIDE_CLAIM_POPUP.key, KizuSettings.HIDE_CLAIM_POPUP.defaultValue,
                     "ポイント獲得の通知を非表示",
                     "チャンネルポイント自動獲得時のメッセージを出しません。自動獲得は続きます。");
-            addSwitch(screen, KizuSettings.DANMAKU_QUICK_SETTINGS.key, KizuSettings.DANMAKU_QUICK_SETTINGS.defaultValue,
-                    "弾幕の設定ボタン",
-                    "プレイヤー右上に弾幕のクイック設定ボタンを表示します。");
+            addSwitch(screen, KizuSettings.AUDIO_ONLY_BUTTON.key, KizuSettings.AUDIO_ONLY_BUTTON.defaultValue,
+                    "バックグラウンド再生（音声のみ）ボタン",
+                    "プレイヤー右上に音声のみ（バックグラウンド再生）切替ボタンを表示します。チャット設定・弾幕の設定はオプション（歯車）メニュー内に配置されます。");
             addSwitch(screen, KizuSettings.MULTI_STREAM_BUTTON.key, KizuSettings.MULTI_STREAM_BUTTON.defaultValue,
                     "マルチ視聴ボタン",
                     "プレイヤー右上に複数配信の同時視聴（サブ小窓 / 最大4枠マルチビュー）ボタンを表示します。");

@@ -73,6 +73,7 @@ public final class NetworkQualityManager {
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
+    private static final CopyOnWriteArrayList<Runnable> AUDIO_ONLY_LISTENERS = new CopyOnWriteArrayList<>();
     private static final ConcurrentHashMap<Class<?>, Field> IVS_FIELD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Method> WRAPPER_QUALITY_METHOD_CACHE = new ConcurrentHashMap<>();
 
@@ -83,6 +84,9 @@ public final class NetworkQualityManager {
     private static volatile int streamLoadSeq = 1;
     private static volatile int lastAppliedStreamSeq = 0;
     private static volatile int activePollGeneration = 0;
+    private static volatile boolean manualAudioOnly;
+    private static volatile boolean cachedAudioOnlyActive;
+    private static volatile String savedQualityBeforeAudioOnly;
 
     private static final Runnable CHECK_NET_250 = () -> evaluateAndDispatchNetworkChange(true);
     private static final Runnable CHECK_NET_900 = () -> evaluateAndDispatchNetworkChange(true);
@@ -116,6 +120,153 @@ public final class NetworkQualityManager {
     public static void removeListener(Listener listener) {
         if (listener == null) return;
         LISTENERS.remove(listener);
+    }
+
+    public static void addAudioOnlyListener(Runnable listener) {
+        if (listener == null) return;
+        AUDIO_ONLY_LISTENERS.addIfAbsent(listener);
+    }
+
+    public static void removeAudioOnlyListener(Runnable listener) {
+        if (listener == null) return;
+        AUDIO_ONLY_LISTENERS.remove(listener);
+    }
+
+    public static boolean isNativeAudioOnlyActive() {
+        return manualAudioOnly || cachedAudioOnlyActive;
+    }
+
+    /** Queries the live IVS MediaPlayer rendition to see whether Audio-Only is currently active. */
+    public static boolean checkNativeAudioOnlyLive() {
+        Object ivs = resolveActiveNativeIvs();
+        if (ivs == null) return manualAudioOnly || cachedAudioOnlyActive;
+        Object cur = readCurrentQuality(ivs);
+        if (cur == null) return manualAudioOnly || cachedAudioOnlyActive;
+        boolean audio = isAudioOnlyQualityObject(cur);
+        updateCachedAudioOnly(audio);
+        return audio;
+    }
+
+    public static void setManualAudioOnly(boolean active) {
+        manualAudioOnly = active;
+        updateCachedAudioOnly(active);
+    }
+
+    /**
+     * Directly switches Twitch's native player wrapper + IVS MediaPlayer between Audio-Only
+     * and video playback, showing a brief confirmation snackbar.
+     */
+    public static boolean toggleNativeAudioOnlyDirect(Activity activity) {
+        ensureInitialized();
+        Object wrapper = lastNativeWrapper.get();
+        Object ivs = resolveActiveNativeIvs();
+        if (ivs == null && wrapper == null) {
+            if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                TwitchUi.showSnackbar(activity, "プレイヤーの準備ができていません", null, 1800L);
+            }
+            return false;
+        }
+
+        boolean currentlyAudio = checkNativeAudioOnlyLive();
+        if (!currentlyAudio) {
+            if (ivs != null) {
+                Boolean autoMode = isAutoQualityEnabled(ivs);
+                if (Boolean.TRUE.equals(autoMode)) {
+                    savedQualityBeforeAudioOnly = "auto";
+                } else {
+                    Object cur = readCurrentQuality(ivs);
+                    String curName = cur == null ? null : invokeString(cur, "getName");
+                    int curH = cur == null ? 0 : invokeInt(cur, "getHeight");
+                    savedQualityBeforeAudioOnly = normalizeSavedQuality(curName, curH);
+                }
+            }
+            manualAudioOnly = true;
+            String applied = ivs != null
+                    ? applyQualityToNativeAndIvs(wrapper, ivs, "audio_only")
+                    : (invokeWrapperQualitySetter(wrapper, "audio_only") ? "audio_only" : null);
+            boolean ok = applied != null || invokeWrapperQualitySetter(wrapper, "audio_only");
+            if (ok) {
+                updateCachedAudioOnly(true);
+                Log.i(TAG, "Switched native player to Audio-Only (background playback)");
+                if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                    TwitchUi.showSnackbar(activity, "バックグラウンド再生（音声のみ）に切り替えました", null, 2200L);
+                }
+            } else {
+                manualAudioOnly = false;
+                if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                    TwitchUi.showSnackbar(activity, "音声のみへの切り替えに失敗しました", null, 2000L);
+                }
+            }
+            return ok;
+        } else {
+            manualAudioOnly = false;
+            String target = savedQualityBeforeAudioOnly;
+            if (target == null || target.isEmpty() || "audio_only".equals(target)) {
+                String autoPreset = isEnabled() ? currentPreset() : "auto";
+                target = "audio_only".equals(autoPreset) ? "auto" : autoPreset;
+            }
+            String applied = ivs != null
+                    ? applyQualityToNativeAndIvs(wrapper, ivs, target)
+                    : (invokeWrapperQualitySetter(wrapper, target) ? target : null);
+            boolean ok = applied != null || invokeWrapperQualitySetter(wrapper, target);
+            if (ok) {
+                updateCachedAudioOnly(false);
+                Log.i(TAG, "Restored native player video playback (target=" + target + ")");
+                if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                    TwitchUi.showSnackbar(activity, "映像再生に戻しました", null, 2000L);
+                }
+            }
+            return ok;
+        }
+    }
+
+    private static String normalizeSavedQuality(String curName, int curHeight) {
+        if (curName != null) {
+            String lower = curName.toLowerCase(Locale.ROOT);
+            if (lower.contains("audio")) return "auto";
+            if (lower.contains("1080")) return "1080p";
+            if (lower.contains("720")) return "720p";
+            if (lower.contains("480")) return "480p";
+            if (lower.contains("360")) return "360p";
+            if (lower.contains("160")) return "160p";
+        }
+        if (curHeight >= 1000) return "1080p";
+        if (curHeight >= 700) return "720p";
+        if (curHeight >= 450) return "480p";
+        if (curHeight >= 300) return "360p";
+        if (curHeight > 0) return "160p";
+        return "auto";
+    }
+
+    private static Object resolveActiveNativeIvs() {
+        Object ivs = lastNativeIvsPlayer.get();
+        Object wrapper = lastNativeWrapper.get();
+        if (wrapper != null) {
+            ResolvedNative refreshed = resolveNativeIvs(wrapper);
+            if (refreshed != null && refreshed.ivsPlayer != null) {
+                ivs = refreshed.ivsPlayer;
+                lastNativeIvsPlayer = new WeakReference<>(ivs);
+            }
+        }
+        return ivs;
+    }
+
+    private static boolean isAudioOnlyQualityObject(Object qualityObj) {
+        if (qualityObj == null) return false;
+        String name = invokeString(qualityObj, "getName");
+        if (name != null && name.toLowerCase(Locale.ROOT).contains("audio")) return true;
+        int height = invokeInt(qualityObj, "getHeight");
+        return height <= 0;
+    }
+
+    private static void updateCachedAudioOnly(boolean active) {
+        if (cachedAudioOnlyActive == active) return;
+        cachedAudioOnlyActive = active;
+        MAIN.post(() -> {
+            for (Runnable r : AUDIO_ONLY_LISTENERS) {
+                try { r.run(); } catch (Throwable ignored) {}
+            }
+        });
     }
 
     public static boolean isEnabled() {
@@ -173,6 +324,8 @@ public final class NetworkQualityManager {
     public static void onNewNativeStreamUri() {
         ensureInitialized();
         streamLoadSeq++;
+        manualAudioOnly = false;
+        updateCachedAudioOnly(false);
         if (!isEnabled()) return;
         Object wrapper = lastNativeWrapper.get();
         Object ivs = lastNativeIvsPlayer.get();
@@ -238,7 +391,7 @@ public final class NetworkQualityManager {
     private static void scheduleNativeStartupAttempt(int gen, int attempt, int verifyPass) {
         long delay = attempt == 0 ? 60L : (verifyPass == 1 ? 750L : NATIVE_POLL_INTERVAL_MS);
         MAIN.postDelayed(() -> {
-            if (gen != activePollGeneration || !isEnabled()) return;
+            if (gen != activePollGeneration || !isEnabled() || manualAudioOnly) return;
             Object ivs = lastNativeIvsPlayer.get();
             Object wrapper = lastNativeWrapper.get();
             if (wrapper != null) {
@@ -279,7 +432,14 @@ public final class NetworkQualityManager {
     }
 
     private static String applyQualityToNativeAndIvs(Object wrapper, Object ivsPlayer, String preset) {
-        return applyQualityInternal(wrapper, ivsPlayer, preset, 0);
+        String applied = applyQualityInternal(wrapper, ivsPlayer, preset, 0);
+        if (applied != null) {
+            boolean isAudio = "audio_only".equals(normalizePreset(preset))
+                    || applied.toLowerCase(Locale.ROOT).contains("audio")
+                    || applied.contains("音声のみ");
+            updateCachedAudioOnly(isAudio);
+        }
+        return applied;
     }
 
     private static String applyQualityInternal(Object wrapper, Object ivsPlayer, String preset, int capMaxHeight) {
@@ -659,7 +819,7 @@ public final class NetworkQualityManager {
                 lastNativeIvsPlayer = new WeakReference<>(ivs);
             }
         }
-        if (ivs != null) {
+        if (ivs != null && !manualAudioOnly) {
             String state = readIvsState(ivs);
             if ("PLAYING".equals(state) || "READY".equals(state) || "BUFFERING".equals(state)) {
                 String res = applyQualityToNativeAndIvs(wrapper, ivs, preset);

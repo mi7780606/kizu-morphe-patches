@@ -1,5 +1,6 @@
 package io.github.bakwudo.uyu.extension.danmaku;
 
+import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
@@ -19,6 +20,26 @@ public final class DanmakuPatch {
     private static volatile WeakReference<DanmakuOverlay> currentOverlay = new WeakReference<>(null);
 
     private DanmakuPatch() {}
+
+    /** Opens DanmakuQuickSettings on the active player overlay (called from player options gear menu). */
+    public static boolean openQuickSettings() {
+        DanmakuOverlay overlay = currentOverlay.get();
+        if (overlay == null) return false;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            overlay.openQuickSettings();
+        } else {
+            mainHandler.post(() -> {
+                DanmakuOverlay active = currentOverlay.get();
+                if (active != null) active.openQuickSettings();
+            });
+        }
+        return true;
+    }
+
+    /** Creates the sliders icon used for the "弾幕の設定" entry in the player options menu. */
+    public static Drawable createQuickSettingsIcon(int sizePx) {
+        return new DanmakuQuickSettings.Icon(sizePx);
+    }
 
     public static void onTheatreCreated(Object theatreViewDelegate) {
         try {

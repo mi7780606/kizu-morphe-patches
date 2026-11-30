@@ -227,8 +227,12 @@ public final class HidePromotionsPatch {
             int chatMenuId = Utils.getResourceId(context, "view_chat_settings", "id");
             if (chatMenuId != 0) {
                 View chatMenu = root.findViewById(chatMenuId);
-                if (chatMenu != null) KizuUiTweaks.bindChatMenuButton(chatMenu);
+                if (chatMenu != null) {
+                    KizuHooks.rememberChatSettings(chatMenu);
+                    KizuUiTweaks.bindChatMenuButton(chatMenu);
+                }
             }
+            PlayerOptionsMenuSupport.onViewCreated(root);
             int cpOuterId = Utils.getResourceId(context, "community_points_outer_container", "id");
             if (cpOuterId != 0) {
                 View cpOuter = root.findViewById(cpOuterId);
