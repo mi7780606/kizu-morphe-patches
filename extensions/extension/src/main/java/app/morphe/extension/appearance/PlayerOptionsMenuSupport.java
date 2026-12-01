@@ -26,6 +26,8 @@ import android.view.accessibility.AccessibilityEvent;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.TextView;
 
 import androidx.constraintlayout.widget.ConstraintLayout;
@@ -434,7 +436,11 @@ public final class PlayerOptionsMenuSupport {
         View decor = window.getDecorView();
         if (decor == null || !decor.isShown()) return false;
         if (decor.findViewWithTag(TwitchUi.TAG_KIZU_OWN_DIALOG) != null) return false;
-        if (decor.findViewWithTag(TAG_KIZU_SECTION) != null) return true;
+        if (isQualityPickerTree(decor, 0)) return false;
+        if (decor.findViewWithTag(TAG_KIZU_SECTION) != null) {
+            lastExplicitGearClickMs = 0L;
+            return true;
+        }
 
         ensureIds(decor.getContext());
 
@@ -443,14 +449,19 @@ public final class PlayerOptionsMenuSupport {
             View sheet = decor.findViewById(designBottomSheetId);
             if (sheet instanceof FrameLayout fl && fl.isShown()) {
                 View rv = findOptionsRecyclerView(fl, 0, true);
-                if (rv != null && injectAboveRecyclerView(rv, fl, dialog)) return true;
+                if (rv != null && injectAboveRecyclerView(rv, fl, dialog)) {
+                    lastExplicitGearClickMs = 0L;
+                    return true;
+                }
 
                 LinearLayout verticalList = findOptionsLinearLayout(fl, 0, true);
                 if (verticalList != null) {
-                    injectAtTopOfLinearLayout(verticalList, fl, dialog);
+                    injectAtEndOfLinearLayout(verticalList, fl, dialog);
+                    lastExplicitGearClickMs = 0L;
                     return true;
                 }
                 injectAtTopOfFrameSheet(fl, decor, dialog);
+                lastExplicitGearClickMs = 0L;
                 return true;
             }
         }
@@ -459,14 +470,19 @@ public final class PlayerOptionsMenuSupport {
         View content = decor.findViewById(android.R.id.content);
         if (content instanceof FrameLayout fl && fl.isShown()) {
             View rv = findOptionsRecyclerView(fl, 0, true);
-            if (rv != null && injectAboveRecyclerView(rv, fl, dialog)) return true;
+            if (rv != null && injectAboveRecyclerView(rv, fl, dialog)) {
+                lastExplicitGearClickMs = 0L;
+                return true;
+            }
 
             LinearLayout verticalList = findOptionsLinearLayout(fl, 0, true);
             if (verticalList != null) {
-                injectAtTopOfLinearLayout(verticalList, fl, dialog);
+                injectAtEndOfLinearLayout(verticalList, fl, dialog);
+                lastExplicitGearClickMs = 0L;
                 return true;
             }
             injectFloatingBarIntoDialogContent(fl, dialog);
+            lastExplicitGearClickMs = 0L;
             return true;
         }
         return false;
@@ -475,14 +491,16 @@ public final class PlayerOptionsMenuSupport {
     private static boolean scanAndInjectActivityTree(View root, boolean allowComposeFallback) {
         if (root == null || !root.isShown()) return false;
 
-        // 1. Visible RecyclerView holding player-options rows (settings_menu*, menu_item_title, or text cues).
+        // 1. Visible RecyclerView holding player-options rows (never quality picker).
         View optionsRv = findOptionsRecyclerView(root, 0, false);
-        if (optionsRv != null) {
+        if (optionsRv != null && !isQualityPickerTree(optionsRv, 0)) {
             View menuRoot = findMenuRootForDismiss(optionsRv, root);
             if (injectAboveRecyclerView(optionsRv, menuRoot, null)) {
+                lastExplicitGearClickMs = 0L;
                 return true;
             }
             attachFloatingBarForTarget(root, optionsRv, menuRoot);
+            lastExplicitGearClickMs = 0L;
             return true;
         }
 
@@ -490,7 +508,10 @@ public final class PlayerOptionsMenuSupport {
         if (videoDebugInfoId != 0) {
             View statsBtn = findVisibleByIdRecursive(root, videoDebugInfoId, 0);
             if (statsBtn != null) {
-                if (injectFromVisibleAnchor(root, statsBtn, null)) return true;
+                if (injectFromVisibleAnchor(root, statsBtn, null)) {
+                    lastExplicitGearClickMs = 0L;
+                    return true;
+                }
             }
         }
 
@@ -498,13 +519,17 @@ public final class PlayerOptionsMenuSupport {
         LinearLayout optionsLl = findOptionsLinearLayout(root, 0, false);
         if (optionsLl != null) {
             View menuRoot = findMenuRootForDismiss(optionsLl, root);
-            injectAtTopOfLinearLayout(optionsLl, menuRoot, null);
+            injectAtEndOfLinearLayout(optionsLl, menuRoot, null);
+            lastExplicitGearClickMs = 0L;
             return true;
         }
 
         View settingsMenuView = findVisibleSettingsMenuContainer(root, 0);
-        if (settingsMenuView != null) {
-            if (injectIntoGenericMenuContainer(settingsMenuView, null)) return true;
+        if (settingsMenuView != null && !isQualityPickerTree(settingsMenuView, 0)) {
+            if (injectIntoGenericMenuContainer(settingsMenuView, null)) {
+                lastExplicitGearClickMs = 0L;
+                return true;
+            }
         }
 
         // 4. Inline design_bottom_sheet inside Activity CoordinatorLayout.
@@ -513,10 +538,12 @@ public final class PlayerOptionsMenuSupport {
             if (sheet instanceof FrameLayout fl
                     && fl.findViewWithTag(TwitchUi.TAG_KIZU_OWN_DIALOG) == null
                     && !containsPageRootDescendant(fl)
+                    && !isQualityPickerTree(fl, 0)
                     && (allowComposeFallback || hasOptionsRowOrCue(fl))) {
                 if (fl.findViewWithTag(TAG_KIZU_SECTION) == null) {
                     injectAtTopOfFrameSheet(fl, fl, null);
                 }
+                lastExplicitGearClickMs = 0L;
                 return true;
             }
         }
@@ -524,8 +551,9 @@ public final class PlayerOptionsMenuSupport {
         // 5. Newly-appeared inline ComposeView sheet right after an explicit gear button tap.
         if (allowComposeFallback) {
             View newComposeSheet = findNewlyShownComposePanel(root, 0);
-            if (newComposeSheet != null) {
+            if (newComposeSheet != null && !isQualityPickerTree(newComposeSheet, 0)) {
                 attachFloatingBarForTarget(root, newComposeSheet, newComposeSheet);
+                lastExplicitGearClickMs = 0L;
                 return true;
             }
         }
@@ -533,103 +561,65 @@ public final class PlayerOptionsMenuSupport {
     }
 
     private static boolean injectAboveRecyclerView(View rv, View menuRoot, Dialog dialog) {
+        if (isQualityPickerTree(rv, 0)) return false;
         View child = rv;
         ViewParent p = rv.getParent();
         for (int depth = 0; depth < 4 && p instanceof ViewGroup vg; depth++) {
             if (isForbiddenActivityHost(vg)) break;
             if (dialog == null && containsPageRootDescendant(vg)) break;
+            if (vg instanceof RadioGroup) break;
             if (vg.findViewWithTag(TAG_KIZU_SECTION) != null) return true;
 
             if (vg instanceof LinearLayout ll && ll.getOrientation() == LinearLayout.VERTICAL) {
                 Context ctx = ll.getContext();
                 RowStyle style = sampleRowStyle(rv instanceof ViewGroup rvg ? rvg : ll, null);
-                LinearLayout section = buildKizuStackedSection(ctx, style, menuRoot, dialog, false, true);
-                int idx = Math.max(0, ll.indexOfChild(child));
-                ll.addView(section, idx, new LinearLayout.LayoutParams(
+                LinearLayout section = buildKizuStackedSection(ctx, style, menuRoot, dialog, false, false);
+                // Append at the end of the LinearLayout so Twitch's existing child indices never shift.
+                ll.addView(section, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                 return true;
-            }
-            if (vg instanceof ConstraintLayout cl && child.getId() != View.NO_ID) {
-                return injectAboveChildInConstraintLayout(cl, child, rv, menuRoot, dialog);
             }
             if (vg instanceof FrameLayout fl) {
                 injectAtTopOfFrameSheet(fl, menuRoot, dialog);
                 return true;
             }
+            // Do NOT mutate ConstraintLayout child constraints directly (breaks Twitch ConstraintSet transitions).
             child = vg;
             p = vg.getParent();
         }
         return false;
     }
 
-    private static boolean injectAboveChildInConstraintLayout(ConstraintLayout cl, View targetChild,
-                                                              View styleSource, View menuRoot, Dialog dialog) {
-        if (cl.findViewWithTag(TAG_KIZU_SECTION) != null) return true;
-        if (dialog == null && containsPageRootDescendant(cl)) return false;
-        ViewGroup.LayoutParams rawLp = targetChild.getLayoutParams();
-        if (!(rawLp instanceof ConstraintLayout.LayoutParams childLp)) return false;
-
-        Context ctx = cl.getContext();
-        RowStyle style = sampleRowStyle(styleSource instanceof ViewGroup svg ? svg : cl, null);
-        LinearLayout section = buildKizuStackedSection(ctx, style, menuRoot, dialog, false, true);
-        int sectionId = View.generateViewId();
-        section.setId(sectionId);
-
-        ConstraintLayout.LayoutParams secLp = new ConstraintLayout.LayoutParams(
-                ConstraintLayout.LayoutParams.MATCH_PARENT,
-                ConstraintLayout.LayoutParams.WRAP_CONTENT);
-        secLp.startToStart = ConstraintLayout.LayoutParams.PARENT_ID;
-        secLp.endToEnd = ConstraintLayout.LayoutParams.PARENT_ID;
-        if (childLp.topToBottom != ConstraintLayout.LayoutParams.UNSET) {
-            secLp.topToBottom = childLp.topToBottom;
-        } else {
-            secLp.topToTop = childLp.topToTop != ConstraintLayout.LayoutParams.UNSET
-                    ? childLp.topToTop
-                    : ConstraintLayout.LayoutParams.PARENT_ID;
-        }
-
-        childLp.topToTop = ConstraintLayout.LayoutParams.UNSET;
-        childLp.topToBottom = sectionId;
-        targetChild.setLayoutParams(childLp);
-        cl.addView(section, secLp);
-        return true;
-    }
-
     private static boolean injectFromVisibleAnchor(View searchRoot, View statsBtn, Dialog dialog) {
-        View childInList = statsBtn;
         ViewParent parent = statsBtn.getParent();
         for (int depth = 0; depth < 6 && parent instanceof ViewGroup group; depth++) {
             if (isForbiddenActivityHost(group)) break;
+            if (dialog == null && containsPageRootDescendant(group)) break;
+            if (group instanceof RadioGroup || isQualityPickerTree(group, 0)) break;
             if (group.findViewWithTag(TAG_KIZU_SECTION) != null) return true;
             if (group instanceof LinearLayout ll && ll.getOrientation() == LinearLayout.VERTICAL
                     && ll.getChildCount() >= 2) {
-                injectAtTopOfLinearLayout(ll, findMenuRootForDismiss(ll, searchRoot), dialog);
+                injectAtEndOfLinearLayout(ll, findMenuRootForDismiss(ll, searchRoot), dialog);
                 return true;
             }
-            childInList = group;
             parent = group.getParent();
         }
 
-        childInList = statsBtn;
         parent = statsBtn.getParent();
         for (int depth = 0; depth < 5 && parent instanceof ViewGroup group; depth++) {
             if (isForbiddenActivityHost(group)) break;
-            if (group.findViewWithTag(TAG_KIZU_SECTION) != null) return true;
-            if (group instanceof ConstraintLayout cl && cl.getChildCount() >= 2) {
-                View firstWithId = findTopMostChildWithId(cl, childInList);
-                if (firstWithId != null && injectAboveChildInConstraintLayout(
-                        cl, firstWithId, cl, findMenuRootForDismiss(cl, searchRoot), dialog)) {
-                    return true;
-                }
+            if (dialog == null && containsPageRootDescendant(group)) break;
+            if (group instanceof FrameLayout fl && !isQualityPickerTree(fl, 0)) {
+                injectAtTopOfFrameSheet(fl, findMenuRootForDismiss(fl, searchRoot), dialog);
+                return true;
             }
-            childInList = group;
             parent = group.getParent();
         }
         return false;
     }
 
     private static boolean injectIntoGenericMenuContainer(View menuRoot, Dialog dialog) {
-        if (menuRoot == null || isForbiddenActivityHost(menuRoot)) return false;
+        if (menuRoot == null || isForbiddenActivityHost(menuRoot) || isQualityPickerTree(menuRoot, 0)) return false;
         if (menuRoot.findViewWithTag(TAG_KIZU_SECTION) != null) return true;
 
         View rv = findOptionsRecyclerView(menuRoot, 0, true);
@@ -637,33 +627,33 @@ public final class PlayerOptionsMenuSupport {
 
         LinearLayout ll = findOptionsLinearLayout(menuRoot, 0, true);
         if (ll != null) {
-            injectAtTopOfLinearLayout(ll, menuRoot, dialog);
+            injectAtEndOfLinearLayout(ll, menuRoot, dialog);
             return true;
         }
-        if (menuRoot instanceof LinearLayout rootLl && rootLl.getOrientation() == LinearLayout.VERTICAL) {
-            injectAtTopOfLinearLayout(rootLl, menuRoot, dialog);
+        if (menuRoot instanceof LinearLayout rootLl && !(rootLl instanceof RadioGroup)
+                && rootLl.getOrientation() == LinearLayout.VERTICAL) {
+            injectAtEndOfLinearLayout(rootLl, menuRoot, dialog);
             return true;
         }
         if (menuRoot instanceof FrameLayout fl) {
             injectAtTopOfFrameSheet(fl, menuRoot, dialog);
             return true;
         }
-        if (menuRoot instanceof ConstraintLayout cl) {
-            View topChild = findTopMostChildWithId(cl, null);
-            if (topChild != null) {
-                return injectAboveChildInConstraintLayout(cl, topChild, cl, menuRoot, dialog);
-            }
-        }
         return false;
     }
 
-    private static void injectAtTopOfLinearLayout(LinearLayout list, View menuRoot, Dialog dialog) {
-        if (list == null || list.findViewWithTag(TAG_KIZU_SECTION) != null) return;
+    /**
+     * Appends Kizu's 2-row section at the end of a non-RadioGroup vertical LinearLayout, preserving
+     * indices 0..N-1 of all existing Twitch menu rows so click dispatch / transitions never break.
+     */
+    private static void injectAtEndOfLinearLayout(LinearLayout list, View menuRoot, Dialog dialog) {
+        if (list == null || list instanceof RadioGroup || list.findViewWithTag(TAG_KIZU_SECTION) != null) return;
+        if (isQualityPickerTree(list, 0)) return;
         if (dialog == null && (isForbiddenActivityHost(list) || containsPageRootDescendant(list))) return;
         Context ctx = list.getContext();
         RowStyle style = sampleRowStyle(list, null);
-        LinearLayout section = buildKizuStackedSection(ctx, style, menuRoot, dialog, false, true);
-        list.addView(section, 0, new LinearLayout.LayoutParams(
+        LinearLayout section = buildKizuStackedSection(ctx, style, menuRoot, dialog, false, false);
+        list.addView(section, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
@@ -1080,8 +1070,10 @@ public final class PlayerOptionsMenuSupport {
                 if (found != null) return found;
             }
         }
-        if (view instanceof LinearLayout ll && ll.getOrientation() == LinearLayout.VERTICAL
+        if (view instanceof LinearLayout ll && !(ll instanceof RadioGroup)
+                && ll.getOrientation() == LinearLayout.VERTICAL
                 && ll.getChildCount() >= 2 && !isForbiddenActivityHost(ll)
+                && !isQualityPickerTree(ll, 0)
                 && (insideConfirmedSheet || !containsPageRootDescendant(ll))) {
             int visibleRows = 0;
             for (int i = 0; i < ll.getChildCount(); i++) {
@@ -1096,7 +1088,8 @@ public final class PlayerOptionsMenuSupport {
     }
 
     private static boolean hasOptionsRowOrCue(ViewGroup list) {
-        if (list == null || containsPageRootDescendant(list)) return false;
+        if (list == null || list instanceof RadioGroup || containsPageRootDescendant(list)
+                || isQualityPickerTree(list, 0)) return false;
         if (videoDebugInfoId != 0) {
             View stats = list.findViewById(videoDebugInfoId);
             if (stats != null && stats.isShown() && stats.getWidth() > 0 && stats.getHeight() > 0) {
@@ -1107,14 +1100,61 @@ public final class PlayerOptionsMenuSupport {
                 || hasExplicitSettingsMenuChildId(list, 0, 4);
     }
 
+    private static boolean isQualityPickerTree(View view, int depth) {
+        if (view == null || !view.isShown()) return false;
+        return hasQualityPickerStructure(view, depth) || countResolutionLabels(view, depth, 8) >= 2;
+    }
+
+    private static boolean hasQualityPickerStructure(View view, int depth) {
+        if (view == null || !view.isShown() || depth > 8) return false;
+        if (view instanceof RadioGroup || view instanceof RadioButton) return true;
+        String idName = resourceEntryName(view);
+        if (idName.startsWith("quality_options")
+                || idName.startsWith("simple_quality")
+                || idName.startsWith("quality_config")
+                || idName.startsWith("quality_selector")
+                || idName.startsWith("video_quality")
+                || idName.startsWith("stream_quality")) {
+            return true;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (hasQualityPickerStructure(vg.getChildAt(i), depth + 1)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static int countResolutionLabels(View view, int depth, int maxDepth) {
+        if (view == null || !view.isShown() || depth > maxDepth) return 0;
+        int count = 0;
+        if (view instanceof TextView tv) {
+            CharSequence cs = tv.getText();
+            if (cs != null && cs.length() >= 4 && cs.length() <= 24) {
+                String s = cs.toString().trim().toLowerCase(Locale.ROOT);
+                if (s.startsWith("1080p") || s.startsWith("720p") || s.startsWith("480p")
+                        || s.startsWith("360p") || s.startsWith("160p")) {
+                    count = 1;
+                }
+            }
+        }
+        if (count >= 2) return count;
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                count += countResolutionLabels(vg.getChildAt(i), depth + 1, maxDepth);
+                if (count >= 2) return count;
+            }
+        }
+        return count;
+    }
+
     private static boolean hasExplicitSettingsMenuChildId(View view, int depth, int maxDepth) {
         if (view == null || !view.isShown() || depth > maxDepth) return false;
         String idName = resourceEntryName(view);
         if (idName.startsWith("settings_menu")
                 || idName.startsWith("player_settings")
                 || idName.startsWith("video_settings")
-                || idName.startsWith("playback_options")
-                || idName.startsWith("quality_options")) {
+                || idName.startsWith("playback_options")) {
             return true;
         }
         if (view instanceof ViewGroup vg) {
@@ -1251,7 +1291,6 @@ public final class PlayerOptionsMenuSupport {
                 || idName.startsWith("player_settings")
                 || idName.startsWith("video_settings")
                 || idName.startsWith("playback_options")
-                || idName.startsWith("quality_options")
                 || idName.contains("sleep_timer")
                 || idName.contains("video_debug_info")
                 || idName.contains("low_latency")) {

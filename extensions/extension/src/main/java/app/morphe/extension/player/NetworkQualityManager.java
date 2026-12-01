@@ -9,6 +9,7 @@ import android.net.NetworkInfo;
 import android.net.NetworkRequest;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.lang.ref.WeakReference;
@@ -37,8 +38,9 @@ public final class NetworkQualityManager {
     private static final String TAG = "KizuNetQuality";
     private static final String IVS_PKG = "com.amazonaws.ivs.player.";
 
-    private static final long NATIVE_POLL_INTERVAL_MS = 120L;
-    private static final int NATIVE_MAX_POLL_ATTEMPTS = 25;
+    private static final long NATIVE_POLL_INTERVAL_MS = 200L;
+    private static final int NATIVE_MAX_POLL_ATTEMPTS = 45;
+    private static final long STALE_QUALITY_GUARD_MS = 320L;
 
     public static final String[] PRESET_VALUES = {
             "auto",
@@ -84,6 +86,8 @@ public final class NetworkQualityManager {
     private static volatile int streamLoadSeq = 1;
     private static volatile int lastAppliedStreamSeq = 0;
     private static volatile int activePollGeneration = 0;
+    private static volatile long lastStreamUriAtMs = 0L;
+    private static volatile boolean streamQualityPending = false;
     private static volatile boolean manualAudioOnly;
     private static volatile boolean cachedAudioOnlyActive;
     private static volatile String savedQualityBeforeAudioOnly;
@@ -324,12 +328,27 @@ public final class NetworkQualityManager {
     public static void onNewNativeStreamUri() {
         ensureInitialized();
         streamLoadSeq++;
+        lastStreamUriAtMs = SystemClock.uptimeMillis();
+        streamQualityPending = true;
         manualAudioOnly = false;
         updateCachedAudioOnly(false);
         if (!isEnabled()) return;
         Object wrapper = lastNativeWrapper.get();
         Object ivs = lastNativeIvsPlayer.get();
         if (wrapper != null || ivs != null) {
+            lastAppliedStreamSeq = streamLoadSeq;
+            startNativeStartupPoll();
+        }
+    }
+
+    /** Called from {@code DanmakuPatch.onPlayerStateChanged} when Twitch's player enters PLAYING. */
+    public static void onNativePlayerPlaying() {
+        ensureInitialized();
+        if (!isEnabled() || manualAudioOnly || !streamQualityPending) return;
+        Object wrapper = lastNativeWrapper.get();
+        Object ivs = lastNativeIvsPlayer.get();
+        if (wrapper != null || ivs != null) {
+            lastAppliedStreamSeq = streamLoadSeq;
             startNativeStartupPoll();
         }
     }
@@ -379,6 +398,7 @@ public final class NetworkQualityManager {
         if (!isEnabled()) return;
         if (newPlayerInstance || lastAppliedStreamSeq != streamLoadSeq) {
             lastAppliedStreamSeq = streamLoadSeq;
+            streamQualityPending = true;
             startNativeStartupPoll();
         }
     }
@@ -389,7 +409,14 @@ public final class NetworkQualityManager {
     }
 
     private static void scheduleNativeStartupAttempt(int gen, int attempt, int verifyPass) {
-        long delay = attempt == 0 ? 60L : (verifyPass == 1 ? 750L : NATIVE_POLL_INTERVAL_MS);
+        long delay;
+        if (verifyPass == 1) {
+            delay = 800L;
+        } else if (verifyPass == 2) {
+            delay = 1400L;
+        } else {
+            delay = attempt == 0 ? 150L : NATIVE_POLL_INTERVAL_MS;
+        }
         MAIN.postDelayed(() -> {
             if (gen != activePollGeneration || !isEnabled() || manualAudioOnly) return;
             Object ivs = lastNativeIvsPlayer.get();
@@ -401,10 +428,26 @@ public final class NetworkQualityManager {
                     lastNativeIvsPlayer = new WeakReference<>(ivs);
                 }
             }
-            if (ivs == null) return;
+            if (ivs == null) {
+                if (verifyPass == 0 && attempt + 1 < NATIVE_MAX_POLL_ATTEMPTS) {
+                    scheduleNativeStartupAttempt(gen, attempt + 1, 0);
+                }
+                return;
+            }
 
             String state = readIvsState(ivs);
             if ("ENDED".equals(state)) return;
+
+            // Avoid matching stale cached qualities from a previously watched stream on the reused IVS player.
+            long sinceUriMs = SystemClock.uptimeMillis() - lastStreamUriAtMs;
+            boolean readyForQuality = "PLAYING".equals(state) || "READY".equals(state)
+                    || ("BUFFERING".equals(state) && sinceUriMs >= STALE_QUALITY_GUARD_MS);
+            if (!readyForQuality && verifyPass == 0) {
+                if (attempt + 1 < NATIVE_MAX_POLL_ATTEMPTS) {
+                    scheduleNativeStartupAttempt(gen, attempt + 1, 0);
+                }
+                return;
+            }
 
             NetworkType net = currentNetworkType();
             lastDispatchedNetwork = net;
@@ -413,8 +456,12 @@ public final class NetworkQualityManager {
             if (applied != null) {
                 if (verifyPass == 0) {
                     Log.i(TAG, "Applied native stream quality: " + applied
-                            + " (preset=" + preset + ", network=" + net + ")");
+                            + " (preset=" + preset + ", network=" + net + ", state=" + state + ")");
                     scheduleNativeStartupAttempt(gen, attempt + 1, 1);
+                } else if (verifyPass == 1) {
+                    scheduleNativeStartupAttempt(gen, attempt + 1, 2);
+                } else {
+                    streamQualityPending = false;
                 }
                 return;
             }
@@ -858,20 +905,22 @@ public final class NetworkQualityManager {
             Network active = cm.getActiveNetwork();
             if (active != null) {
                 NetworkCapabilities activeCaps = cm.getNetworkCapabilities(active);
-                if (activeCaps != null && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                            || activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                        return NetworkType.WIFI;
-                    }
-                    if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                        return NetworkType.MOBILE;
-                    }
+                if (activeCaps != null) {
+                    // On Android 10+, even VPN active networks inherit the underlying physical transport.
+                    boolean hasWifi = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+                    boolean hasCell = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+                    if (hasWifi && !hasCell) return NetworkType.WIFI;
+                    if (hasCell && !hasWifi) return NetworkType.MOBILE;
                 }
             }
 
-            // Active network is a VPN or ambiguous: inspect physical internet-capable networks.
-            boolean sawWifi = false;
-            boolean sawCellular = false;
+            // Active network is a VPN without underlying transport flags or ambiguous:
+            // inspect physical internet-capable networks, strongly preferring VALIDATED ones.
+            boolean validatedWifi = false;
+            boolean validatedCell = false;
+            boolean anyWifi = false;
+            boolean anyCell = false;
             Network[] all = cm.getAllNetworks();
             if (all != null) {
                 for (Network net : all) {
@@ -879,16 +928,22 @@ public final class NetworkQualityManager {
                     NetworkCapabilities caps = cm.getNetworkCapabilities(net);
                     if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
                     if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
+                    boolean validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                     if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                             || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                        sawWifi = true;
+                        anyWifi = true;
+                        if (validated) validatedWifi = true;
                     } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                        sawCellular = true;
+                        anyCell = true;
+                        if (validated) validatedCell = true;
                     }
                 }
             }
-            if (sawWifi) return NetworkType.WIFI;
-            if (sawCellular) return NetworkType.MOBILE;
+            if (validatedWifi) return NetworkType.WIFI;
+            if (validatedCell) return NetworkType.MOBILE;
+            if (anyWifi && !anyCell) return NetworkType.WIFI;
+            if (anyCell && !anyWifi) return NetworkType.MOBILE;
+            if (anyWifi) return NetworkType.WIFI;
 
             NetworkInfo info = cm.getActiveNetworkInfo();
             if (info != null && info.isConnected()) {

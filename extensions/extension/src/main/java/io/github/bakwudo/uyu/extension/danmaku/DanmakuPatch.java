@@ -69,6 +69,7 @@ public final class DanmakuPatch {
             boolean paused;
             if (name.equals("PLAYING")) {
                 paused = false;
+                try { app.morphe.extension.player.NetworkQualityManager.onNativePlayerPlaying(); } catch (Throwable ignored) {}
             } else if (name.equals("PAUSED")) {
                 paused = true;
             } else if (name.equals("STOPPED")) {
