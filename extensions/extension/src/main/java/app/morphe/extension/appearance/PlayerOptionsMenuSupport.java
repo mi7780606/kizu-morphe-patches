@@ -99,6 +99,9 @@ public final class PlayerOptionsMenuSupport {
     private static volatile int menuItemIconId = -1;
     private static volatile int chatRecyclerId = -1;
     private static volatile int followingRecyclerId = -1;
+    private static volatile int theatreRootId = -1;
+    private static volatile int playerViewDelegateId = -1;
+    private static volatile int playerOverlayId = -1;
 
     private static volatile long lastExplicitGearClickMs;
     private static volatile WeakReference<View> theatreRootRef = new WeakReference<>(null);
@@ -196,8 +199,9 @@ public final class PlayerOptionsMenuSupport {
                 WeakReference<View> ref = new WeakReference<>(root);
                 MAIN.postDelayed(() -> {
                     View r = ref.get();
-                    if (r != null && r.isAttachedToWindow() && r.isShown()) {
-                        scanAndInjectActivityTree(r.getRootView(), false);
+                    if (r != null && r.isAttachedToWindow() && r.isShown()
+                            && !containsPageRootDescendant(r)) {
+                        scanAndInjectActivityTree(r, false);
                     }
                 }, 90L);
             }
@@ -245,7 +249,9 @@ public final class PlayerOptionsMenuSupport {
         menuRoot.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (v.isShown() && (r - l) > 0 && (b - t) > 0) {
                 MAIN.post(() -> {
-                    if (v.isShown()) scanAndInjectActivityTree(v.getRootView(), false);
+                    if (v.isShown() && !containsPageRootDescendant(v)) {
+                        scanAndInjectActivityTree(v, false);
+                    }
                 });
             }
         });
@@ -274,10 +280,6 @@ public final class PlayerOptionsMenuSupport {
 
         if (hitAnyGearButton(decor, rawX, rawY, slop)) {
             triggerGearScan(activity, true);
-            return;
-        }
-        if (hitPlayerRegion(decor, rawX, rawY)) {
-            triggerGearScan(activity, false);
         }
     }
 
@@ -510,7 +512,8 @@ public final class PlayerOptionsMenuSupport {
             View sheet = findVisibleByIdRecursive(root, designBottomSheetId, 0);
             if (sheet instanceof FrameLayout fl
                     && fl.findViewWithTag(TwitchUi.TAG_KIZU_OWN_DIALOG) == null
-                    && (allowComposeFallback || containsPlayerOptionsCue(fl, 0))) {
+                    && !containsPageRootDescendant(fl)
+                    && (allowComposeFallback || hasOptionsRowOrCue(fl))) {
                 if (fl.findViewWithTag(TAG_KIZU_SECTION) == null) {
                     injectAtTopOfFrameSheet(fl, fl, null);
                 }
@@ -534,6 +537,7 @@ public final class PlayerOptionsMenuSupport {
         ViewParent p = rv.getParent();
         for (int depth = 0; depth < 4 && p instanceof ViewGroup vg; depth++) {
             if (isForbiddenActivityHost(vg)) break;
+            if (dialog == null && containsPageRootDescendant(vg)) break;
             if (vg.findViewWithTag(TAG_KIZU_SECTION) != null) return true;
 
             if (vg instanceof LinearLayout ll && ll.getOrientation() == LinearLayout.VERTICAL) {
@@ -561,6 +565,7 @@ public final class PlayerOptionsMenuSupport {
     private static boolean injectAboveChildInConstraintLayout(ConstraintLayout cl, View targetChild,
                                                               View styleSource, View menuRoot, Dialog dialog) {
         if (cl.findViewWithTag(TAG_KIZU_SECTION) != null) return true;
+        if (dialog == null && containsPageRootDescendant(cl)) return false;
         ViewGroup.LayoutParams rawLp = targetChild.getLayoutParams();
         if (!(rawLp instanceof ConstraintLayout.LayoutParams childLp)) return false;
 
@@ -654,6 +659,7 @@ public final class PlayerOptionsMenuSupport {
 
     private static void injectAtTopOfLinearLayout(LinearLayout list, View menuRoot, Dialog dialog) {
         if (list == null || list.findViewWithTag(TAG_KIZU_SECTION) != null) return;
+        if (dialog == null && (isForbiddenActivityHost(list) || containsPageRootDescendant(list))) return;
         Context ctx = list.getContext();
         RowStyle style = sampleRowStyle(list, null);
         LinearLayout section = buildKizuStackedSection(ctx, style, menuRoot, dialog, false, true);
@@ -668,6 +674,7 @@ public final class PlayerOptionsMenuSupport {
      */
     private static void injectAtTopOfFrameSheet(FrameLayout sheet, View menuRoot, Dialog dialog) {
         if (sheet == null || sheet.findViewWithTag(TAG_KIZU_SECTION) != null) return;
+        if (dialog == null && containsPageRootDescendant(sheet)) return;
         Context ctx = sheet.getContext();
         RowStyle style = sampleRowStyle(sheet, null);
         LinearLayout section = buildKizuStackedSection(ctx, style, menuRoot, dialog, true, true);
@@ -1066,8 +1073,16 @@ public final class PlayerOptionsMenuSupport {
 
     private static LinearLayout findOptionsLinearLayout(View view, int depth, boolean insideConfirmedSheet) {
         if (view == null || !view.isShown() || depth > MAX_TREE_DEPTH) return null;
+        // Post-order: always prefer the innermost options list, never an outer page/screen LinearLayout.
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                LinearLayout found = findOptionsLinearLayout(vg.getChildAt(i), depth + 1, insideConfirmedSheet);
+                if (found != null) return found;
+            }
+        }
         if (view instanceof LinearLayout ll && ll.getOrientation() == LinearLayout.VERTICAL
-                && ll.getChildCount() >= 2 && !isForbiddenActivityHost(ll)) {
+                && ll.getChildCount() >= 2 && !isForbiddenActivityHost(ll)
+                && (insideConfirmedSheet || !containsPageRootDescendant(ll))) {
             int visibleRows = 0;
             for (int i = 0; i < ll.getChildCount(); i++) {
                 View c = ll.getChildAt(i);
@@ -1077,18 +1092,77 @@ public final class PlayerOptionsMenuSupport {
                 return ll;
             }
         }
-        if (view instanceof ViewGroup vg) {
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                LinearLayout found = findOptionsLinearLayout(vg.getChildAt(i), depth + 1, insideConfirmedSheet);
-                if (found != null) return found;
-            }
-        }
         return null;
     }
 
     private static boolean hasOptionsRowOrCue(ViewGroup list) {
-        if (videoDebugInfoId != 0 && list.findViewById(videoDebugInfoId) != null) return true;
-        return containsPlayerOptionsCue(list, 0);
+        if (list == null || containsPageRootDescendant(list)) return false;
+        if (videoDebugInfoId != 0) {
+            View stats = list.findViewById(videoDebugInfoId);
+            if (stats != null && stats.isShown() && stats.getWidth() > 0 && stats.getHeight() > 0) {
+                return true;
+            }
+        }
+        return countPlayerOptionsCues(list, 0, 5) >= 2
+                || hasExplicitSettingsMenuChildId(list, 0, 4);
+    }
+
+    private static boolean hasExplicitSettingsMenuChildId(View view, int depth, int maxDepth) {
+        if (view == null || !view.isShown() || depth > maxDepth) return false;
+        String idName = resourceEntryName(view);
+        if (idName.startsWith("settings_menu")
+                || idName.startsWith("player_settings")
+                || idName.startsWith("video_settings")
+                || idName.startsWith("playback_options")
+                || idName.startsWith("quality_options")) {
+            return true;
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (hasExplicitSettingsMenuChildId(vg.getChildAt(i), depth + 1, maxDepth)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static int countPlayerOptionsCues(View view, int depth, int maxDepth) {
+        if (view == null || !view.isShown() || depth > maxDepth) return 0;
+        int count = 0;
+        if (view instanceof TextView tv) {
+            CharSequence cs = tv.getText();
+            if (cs != null && cs.length() > 0 && cs.length() <= 36) {
+                String s = cs.toString().trim().toLowerCase(Locale.ROOT);
+                if (s.equals("画質") || s.equals("quality") || s.startsWith("画質")
+                        || s.contains("動画統計") || s.equals("video stats")
+                        || s.contains("スリープタイマー") || s.equals("sleep timer")
+                        || s.contains("低遅延") || s.equals("low latency")
+                        || s.equals("再生速度") || s.equals("playback speed")
+                        || s.equals("自動再生") || s.equals("autoplay")
+                        || s.equals("音声のみ") || s.equals("audio only")
+                        || s.equals("字幕") || s.equals("subtitles") || s.equals("closed captions")) {
+                    count = 1;
+                }
+            }
+        }
+        if (count >= 2) return count;
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                count += countPlayerOptionsCues(vg.getChildAt(i), depth + 1, maxDepth);
+                if (count >= 2) return count;
+            }
+        }
+        return count;
+    }
+
+    private static boolean containsPageRootDescendant(View view) {
+        if (view == null) return false;
+        if (view.findViewById(android.R.id.content) != null) return true;
+        if (theatreRootId != 0 && view.findViewById(theatreRootId) != null) return true;
+        if (playerViewDelegateId != 0 && view.findViewById(playerViewDelegateId) != null) return true;
+        if (playerOverlayId != 0 && view.findViewById(playerOverlayId) != null) return true;
+        if (chatRecyclerId != 0 && view.findViewById(chatRecyclerId) != null) return true;
+        if (followingRecyclerId != 0 && view.findViewById(followingRecyclerId) != null) return true;
+        return false;
     }
 
     private static View findVisibleByIdRecursive(View view, int targetId, int depth) {
@@ -1323,7 +1397,9 @@ public final class PlayerOptionsMenuSupport {
                 || name.equals("player_view_delegate")
                 || name.equals("draggable_layout")
                 || name.equals("fragment_container")
-                || name.equals("design_bottom_sheet");
+                || name.equals("design_bottom_sheet")
+                || name.equals("action_bar_root")
+                || name.equals("decor_content_parent");
     }
 
     private static boolean isMainSettingsActivity(Context ctx) {
@@ -1367,6 +1443,15 @@ public final class PlayerOptionsMenuSupport {
         }
         if (followingRecyclerId == -1) {
             followingRecyclerId = Utils.getResourceId(ctx, "following_list_recycler_view", "id");
+        }
+        if (theatreRootId == -1) {
+            theatreRootId = Utils.getResourceId(ctx, "theatre_root_container", "id");
+        }
+        if (playerViewDelegateId == -1) {
+            playerViewDelegateId = Utils.getResourceId(ctx, "player_view_delegate", "id");
+        }
+        if (playerOverlayId == -1) {
+            playerOverlayId = Utils.getResourceId(ctx, "player_overlay_container", "id");
         }
     }
 
