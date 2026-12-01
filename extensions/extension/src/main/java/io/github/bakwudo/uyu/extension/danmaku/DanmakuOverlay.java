@@ -227,9 +227,6 @@ final class DanmakuOverlay {
             Utils.logInfo("Danmaku: video container not found");
             return null;
         }
-        try {
-            app.morphe.extension.appearance.PlayerOptionsMenuSupport.onTheatreAttached(theatreRoot, controlsLayout);
-        } catch (Throwable ignored) {}
         return new DanmakuOverlay(playerLayout, video, controlsLayout);
     }
 
@@ -419,9 +416,6 @@ final class DanmakuOverlay {
             if (view == null) continue;
             if (id == settingsButtonId) {
                 template = view;
-                try {
-                    app.morphe.extension.appearance.PlayerOptionsMenuSupport.ensureGearHooked(view);
-                } catch (Throwable ignored) {}
             }
             if (isSkippedHiddenTopButton(id) || !view.isShown() || view.getWidth() <= 0) continue;
             buttonRect.set(0, 0, view.getWidth(), view.getHeight());

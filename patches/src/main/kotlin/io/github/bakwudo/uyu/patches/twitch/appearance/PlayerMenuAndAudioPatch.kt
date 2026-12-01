@@ -1,27 +1,32 @@
 package io.github.bakwudo.uyu.patches.twitch.appearance
 
-import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.BytecodePatchContext
 import app.morphe.patcher.patch.bytecodePatch
 import app.morphe.patcher.patch.resourcePatch
-import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
-import com.android.tools.smali.dexlib2.iface.reference.StringReference
+import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
 import io.github.bakwudo.uyu.patches.twitch.shared.EXTENSION_PACKAGE
 import io.github.bakwudo.uyu.patches.twitch.shared.sharedExtensionPatch
-import io.github.bakwudo.uyu.patches.util.addInstructionsAtControlFlowLabel
 import org.w3c.dom.Element
 
 private const val OPTIONS_SUPPORT = "$EXTENSION_PACKAGE/appearance/PlayerOptionsMenuSupport;"
 private const val BG_AUDIO_PLAYER = "$EXTENSION_PACKAGE/player/BackgroundAudioPlayer;"
 private const val BG_AUDIO_SERVICE_CLASS = "app.morphe.extension.player.BackgroundAudioService"
+
+// Verified Twitch Android 31.3.1 (3103016) base.apk resource ID for @string/options_title.
+private const val RES_STRING_OPTIONS_TITLE = 0x7f150f9aL
 
 private val backgroundAudioManifestPatch = resourcePatch {
     execute {
@@ -69,10 +74,13 @@ private val backgroundAudioManifestPatch = resourcePatch {
 }
 
 /**
- * 1. Registers all direct {@code android.app.Dialog} subclasses (including Material BottomSheetDialog
- *    and Jetpack Compose ModalBottomSheet DialogWrapper / ComponentDialog) so Kizu can reliably
- *    inject "チャット設定" and "弾幕の設定" into Twitch's player gear options sheet on Android 17.
- * 2. Intercepts {@code Activity.enterPictureInPictureMode} and {@code setPictureInPictureParams}
+ * 1. Injects "チャット設定" and "弾幕の設定" into BOTH verified Twitch 31.3.1 player options menus:
+ *    - Classic Theatre XML StreamSettingsViewDelegate (`Lgt10;` attached in `Las10;->v2`),
+ *      inserting into `options_scrollview.getChildAt(0)` without touching `@id/quality_options`.
+ *    - Vertical / Skyline Theatre Compose Options ModalBottomSheet (`Lpp60;->j`, with dismiss
+ *      callbacks captured from `Lep70;->invoke` and `Lrnn;->invoke`), rendering native Twitch
+ *      Compose section header (`Lv3k;->c`) and ActionSheet rows (`Ls4k;->b`).
+ * 2. Intercepts `Activity.enterPictureInPictureMode` and `setPictureInPictureParams`
  *    so leaving the app during Audio-Only background playback never shrinks Twitch into PiP.
  */
 internal val playerMenuAndAudioPatch = bytecodePatch {
@@ -80,70 +88,168 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
     dependsOn(sharedExtensionPatch, backgroundAudioManifestPatch)
 
     execute {
-        hookDirectDialogSubclasses()
-        hookComposePlayerSettingsControls()
+        hookClassicStreamSettingsAttach()
+        hookComposeStreamSettingsSheet()
         hookPictureInPictureCalls()
     }
 }
 
-private fun BytecodePatchContext.hookComposePlayerSettingsControls() {
-    val targets = mutableListOf<Pair<String, String>>()
-    classDefForEach { classDef ->
-        if (classDef.type.startsWith("Lapp/morphe/extension/") ||
-            classDef.type.startsWith("Lio/github/bakwudo/uyu/extension/")
-        ) {
-            return@classDefForEach
-        }
-        classDef.methods.forEach { method ->
-            val impl = method.implementation ?: return@forEach
-            val hasSettingStr = impl.instructions.any { insn ->
-                val str = ((insn as? ReferenceInstruction)?.reference as? StringReference)?.string
-                str == "player_settings_button"
-            }
-            if (hasSettingStr) {
-                val sig = "${method.name}(${method.parameterTypes.joinToString("")})${method.returnType}"
-                targets += classDef.type to sig
-            }
-        }
+/**
+ * Verified against Twitch 31.3.1 `classes.dex` (`Las10;->v2(BaseViewDelegate)V`):
+ *   0x000c: iput-object v9, v8, Las10;->M:Lgt10;
+ *   0x000e: iget-object v2, v8, Las10;->n:Lwe9;
+ *
+ * Right after `iput-object v9, v8, Las10;->M:Lgt10;`, registers `v2` and `v3` are dead,
+ * `v8` is `Las10` (with field `D:Lht10;` extending `ViewDelegateFactory`), and `v9` is
+ * `Lgt10` (extending `BaseViewDelegate` with field `b:Landroid/view/View;`).
+ */
+private fun BytecodePatchContext.hookClassicStreamSettingsAttach() {
+    val presenterClass = mutableClassDefBy("Las10;")
+    val attachMethod = presenterClass.methods.singleOrNull {
+        it.name == "v2" &&
+            it.parameterTypes.size == 1 &&
+            it.parameterTypes[0].toString() == "Ltv/twitch/android/core/mvp/viewdelegate/BaseViewDelegate;" &&
+            it.returnType == "V"
+    } ?: throw IllegalStateException("Las10;->v2(BaseViewDelegate)V not found in Twitch 31.3.1")
+
+    val insns = attachMethod.instructions
+    val putIdx = insns.indexOfFirst { insn ->
+        if (insn.opcode != Opcode.IPUT_OBJECT) return@indexOfFirst false
+        val ref = (insn as? ReferenceInstruction)?.reference as? FieldReference ?: return@indexOfFirst false
+        ref.definingClass == "Las10;" && ref.name == "M" && ref.type == "Lgt10;"
+    }
+    if (putIdx < 0) {
+        throw IllegalStateException("Las10;->M:Lgt10; iput-object not found in Las10;->v2")
     }
 
-    targets.distinct().forEach { (classType, sig) ->
-        val mutableClass = mutableClassDefBy(classType)
-        val method = mutableClass.methods.singleOrNull {
-            "${it.name}(${it.parameterTypes.joinToString("")})${it.returnType}" == sig
-        } ?: return@forEach
-        method.addInstruction(
-            0,
-            "invoke-static {}, $OPTIONS_SUPPORT->onComposeControlsEvent()V",
-        )
-    }
+    val putInsn = insns[putIdx] as TwoRegisterInstruction
+    val delegateReg = putInsn.registerA // v9 (Lgt10)
+    val presenterReg = putInsn.registerB // v8 (Las10)
+
+    attachMethod.addInstructions(
+        putIdx + 1,
+        """
+        iget-object v2, v$delegateReg, Ltv/twitch/android/core/mvp/viewdelegate/BaseViewDelegate;->b:Landroid/view/View;
+        iget-object v3, v$presenterReg, Las10;->D:Lht10;
+        invoke-static { v2, v3 }, $OPTIONS_SUPPORT->onStreamSettingsAttached(Landroid/view/View;Ljava/lang/Object;)V
+        """.trimIndent(),
+    )
 }
 
-private fun BytecodePatchContext.hookDirectDialogSubclasses() {
-    val dialogBaseTypes = mutableSetOf<String>()
-    classDefForEach { classDef ->
-        if ((classDef.superclass == "Landroid/app/Dialog;" || classDef.superclass == "Landroid/app/AlertDialog;") &&
-            !classDef.type.startsWith("Lapp/morphe/extension/") &&
-            !classDef.type.startsWith("Lio/github/bakwudo/uyu/extension/")
-        ) {
-            dialogBaseTypes += classDef.type
-        }
+/**
+ * Verified against Twitch 31.3.1 `classes5.dex` (`Lpp60;->j(Lux9;I)V`), `classes.dex`
+ * (`Lep70;->invoke`), and `classes5.dex` (`Lrnn;->invoke`):
+ * - `Lpp60;->j` renders `@string/options_title` (0x7f150f9a) at the top of the Compose options
+ *   sheet column (`v7` = `Lux9` Composer, `v0..v6, v8, v9` dead after `Lr2s;->e`).
+ * - We emit Twitch's own Compose section header (`Lv3k;->c`) and two native rows (`Ls4k;->b`)
+ *   immediately after `Lr2s;->e`.
+ * - `Lep70;->invoke` (live stream) and `Lrnn;->invoke` (VOD) pass their `onDismissRequest`
+ *   (`Lsii`) into `Lw04;->i` (`ModalBottomSheet`); we register that exact callback so tapping
+ *   either Kizu row closes the Compose sheet cleanly before opening Chat/Danmaku settings.
+ */
+private fun BytecodePatchContext.hookComposeStreamSettingsSheet() {
+    // 1. Native Compose rows in Lpp60;->j(Lux9;I)V
+    val pp60Class = mutableClassDefBy("Lpp60;")
+    val headerMethod = pp60Class.methods.singleOrNull {
+        it.name == "j" &&
+            it.parameterTypes.size == 2 &&
+            it.parameterTypes[0].toString() == "Lux9;" &&
+            it.parameterTypes[1].toString() == "I" &&
+            it.returnType == "V"
+    } ?: throw IllegalStateException("Lpp60;->j(Lux9;I)V not found in Twitch 31.3.1")
+
+    val hasOptionsTitle = headerMethod.instructions.any { insn ->
+        (insn as? WideLiteralInstruction)?.wideLiteral == RES_STRING_OPTIONS_TITLE
+    }
+    if (!hasOptionsTitle) {
+        throw IllegalStateException("Lpp60;->j does not reference @string/options_title (0x7f150f9a)")
     }
 
-    dialogBaseTypes.forEach { dialogType ->
-        val mutableClass = mutableClassDefBy(dialogType)
-        mutableClass.methods.filter {
-            it.name == "<init>" && !AccessFlags.STATIC.isSet(it.accessFlags) && it.implementation != null
-        }.forEach { ctor ->
-            val returns = ctor.instructions.indices.filter { ctor.instructions[it].opcode == Opcode.RETURN_VOID }
-            returns.asReversed().forEach { idx ->
-                ctor.addInstructionsAtControlFlowLabel(
-                    idx,
-                    "invoke-static/range { p0 .. p0 }, $OPTIONS_SUPPORT->onDialogCreated(Landroid/app/Dialog;)V",
-                )
-            }
-        }
+    val titleCallIdx = headerMethod.instructions.indexOfFirst { insn ->
+        if (insn.opcode != Opcode.INVOKE_STATIC_RANGE) return@indexOfFirst false
+        val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: return@indexOfFirst false
+        ref.definingClass == "Lr2s;" && ref.name == "e"
     }
+    if (titleCallIdx < 0) {
+        throw IllegalStateException("Lr2s;->e call not found in Lpp60;->j")
+    }
+    val rangeInsn = headerMethod.instructions[titleCallIdx] as RegisterRangeInstruction
+    if (rangeInsn.startRegister != 0 || rangeInsn.registerCount != 10) {
+        throw IllegalStateException(
+            "Unexpected Lr2s;->e register range in Lpp60;->j: v${rangeInsn.startRegister} count=${rangeInsn.registerCount}",
+        )
+    }
+
+    headerMethod.addInstructions(
+        titleCallIdx + 1,
+        """
+        const/4 v0, 0x0
+        const/4 v1, 0x1
+        const/4 v2, 0x0
+        sget-object v3, $OPTIONS_SUPPORT->LABEL_SECTION_HEADER:Ljava/lang/String;
+        invoke-static { v0, v1, v7, v2, v3 }, Lv3k;->c(IILux9;Lleq;Ljava/lang/String;)V
+
+        sget-object v0, $OPTIONS_SUPPORT->LABEL_CHAT_SETTINGS:Ljava/lang/String;
+        const/4 v1, 0x0
+        const/4 v2, 0x0
+        const/4 v3, 0x0
+        const-class v4, Lsii;
+        sget-object v5, Ltl50;->a:Ltl50;
+        invoke-static { v4, v5 }, $OPTIONS_SUPPORT->composeChatSettingsCallback(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;
+        move-result-object v4
+        check-cast v4, Lsii;
+        const/4 v5, 0x0
+        const/4 v6, 0x0
+        const/4 v8, 0x0
+        const/16 v9, 0x6e
+        invoke-static/range { v0 .. v9 }, Ls4k;->b(Ljava/lang/String;Lleq;Ljava/lang/String;ZLsii;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function2;Lux9;II)V
+
+        sget-object v0, $OPTIONS_SUPPORT->LABEL_DANMAKU_SETTINGS:Ljava/lang/String;
+        const/4 v1, 0x0
+        const/4 v2, 0x0
+        const/4 v3, 0x0
+        const-class v4, Lsii;
+        sget-object v5, Ltl50;->a:Ltl50;
+        invoke-static { v4, v5 }, $OPTIONS_SUPPORT->composeDanmakuSettingsCallback(Ljava/lang/Class;Ljava/lang/Object;)Ljava/lang/Object;
+        move-result-object v4
+        check-cast v4, Lsii;
+        const/4 v5, 0x0
+        const/4 v6, 0x0
+        const/4 v8, 0x0
+        const/16 v9, 0x6e
+        invoke-static/range { v0 .. v9 }, Ls4k;->b(Ljava/lang/String;Lleq;Ljava/lang/String;ZLsii;Lkotlin/jvm/functions/Function2;Lkotlin/jvm/functions/Function2;Lux9;II)V
+        """.trimIndent(),
+    )
+
+    // 2. Capture exact onDismissRequest (Lsii) in Lep70;->invoke (live) and Lrnn;->invoke (VOD)
+    hookComposeDismissCallback("Lep70;")
+    hookComposeDismissCallback("Lrnn;")
+}
+
+private fun BytecodePatchContext.hookComposeDismissCallback(hostClassType: String) {
+    val hostClass = mutableClassDefBy(hostClassType)
+    val invokeMethod = hostClass.methods.singleOrNull {
+        it.name == "invoke" &&
+            it.parameterTypes.size == 2 &&
+            it.parameterTypes[0].toString() == "Ljava/lang/Object;" &&
+            it.parameterTypes[1].toString() == "Ljava/lang/Object;"
+    } ?: return
+
+    val insns = invokeMethod.instructions
+    val castIdx = insns.indexOfFirst { insn ->
+        if (insn.opcode != Opcode.CHECK_CAST) return@indexOfFirst false
+        val ref = (insn as? ReferenceInstruction)?.reference as? TypeReference ?: return@indexOfFirst false
+        ref.type == "Lsii;"
+    }
+    if (castIdx < 0) return
+
+    val reg = (insns[castIdx] as OneRegisterInstruction).registerA
+    val invokeStmt = if (reg <= 15) {
+        "invoke-static { v$reg }, $OPTIONS_SUPPORT->registerComposeDismissCallback(Ljava/lang/Object;)V"
+    } else {
+        "invoke-static/range { v$reg .. v$reg }, $OPTIONS_SUPPORT->registerComposeDismissCallback(Ljava/lang/Object;)V"
+    }
+    invokeMethod.addInstructions(castIdx + 1, invokeStmt)
 }
 
 private fun BytecodePatchContext.hookPictureInPictureCalls() {

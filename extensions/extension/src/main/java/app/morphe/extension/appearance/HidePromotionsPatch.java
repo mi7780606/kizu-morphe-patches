@@ -232,7 +232,6 @@ public final class HidePromotionsPatch {
                     KizuUiTweaks.bindChatMenuButton(chatMenu);
                 }
             }
-            PlayerOptionsMenuSupport.onViewCreated(root);
             int cpOuterId = Utils.getResourceId(context, "community_points_outer_container", "id");
             if (cpOuterId != 0) {
                 View cpOuter = root.findViewById(cpOuterId);
