@@ -65,7 +65,7 @@ public final class PlayerOptionsMenuSupport {
     private static final String TAG = "KizuPlayerOptions";
     private static final String TAG_KIZU_SECTION = "kizu_player_options_section";
     private static final String TAG_KIZU_FLOATING = "kizu_player_options_floating";
-    private static final long GEAR_CLICK_WINDOW_MS = 2800L;
+    private static final long GEAR_CLICK_WINDOW_MS = 1800L;
     private static final int MAX_TRACKED_DIALOGS = 8;
     private static final int MAX_TREE_DEPTH = 28;
 
@@ -148,7 +148,7 @@ public final class PlayerOptionsMenuSupport {
     public static void onComposeControlsEvent() {
         Activity act = Utils.getCurrentActivity();
         if (act == null || isMainSettingsActivity(act)) return;
-        triggerGearScan(act, true);
+        triggerGearScan(act, false);
     }
 
     /** Bytecode hook called at the end of every direct {@code android.app.Dialog} subclass constructor. */
@@ -174,17 +174,19 @@ public final class PlayerOptionsMenuSupport {
                 }
             }
 
-            WeakReference<Dialog> ref = new WeakReference<>(dialog);
-            Runnable tryNow = () -> {
-                Dialog d = ref.get();
-                if (d == null || !d.isShowing()) return;
-                if (isWithinExplicitGearWindow() || looksLikePlayerOptionsDialog(d)) {
-                    tryInjectIntoDialog(d);
-                }
-            };
-            MAIN.postDelayed(tryNow, 60L);
-            MAIN.postDelayed(tryNow, 200L);
-            MAIN.postDelayed(tryNow, 450L);
+            if (isWithinExplicitGearWindow()) {
+                WeakReference<Dialog> ref = new WeakReference<>(dialog);
+                Runnable tryNow = () -> {
+                    Dialog d = ref.get();
+                    if (d == null || !d.isShowing()) return;
+                    if (isWithinExplicitGearWindow()) {
+                        tryInjectIntoDialog(d);
+                    }
+                };
+                MAIN.postDelayed(tryNow, 60L);
+                MAIN.postDelayed(tryNow, 200L);
+                MAIN.postDelayed(tryNow, 450L);
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -198,14 +200,6 @@ public final class PlayerOptionsMenuSupport {
 
             if (looksLikePlayerOptionsRoot(root, 0)) {
                 watchLazyMenuRoot(root);
-                WeakReference<View> ref = new WeakReference<>(root);
-                MAIN.postDelayed(() -> {
-                    View r = ref.get();
-                    if (r != null && r.isAttachedToWindow() && r.isShown()
-                            && !containsPageRootDescendant(r)) {
-                        scanAndInjectActivityTree(r, false);
-                    }
-                }, 90L);
             }
         } catch (Throwable ignored) {}
     }
@@ -249,9 +243,10 @@ public final class PlayerOptionsMenuSupport {
             if (!WATCHED_MENU_ROOTS.add(menuRoot)) return;
         }
         menuRoot.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            if (v.isShown() && (r - l) > 0 && (b - t) > 0) {
+            if (isWithinExplicitGearWindow() && v.isShown() && (r - l) > 0 && (b - t) > 0) {
                 MAIN.post(() -> {
-                    if (v.isShown() && !containsPageRootDescendant(v)) {
+                    if (isWithinExplicitGearWindow() && v.isShown()
+                            && !containsPageRootDescendant(v) && !isVideoStatsTree(v, 0)) {
                         scanAndInjectActivityTree(v, false);
                     }
                 });
@@ -436,7 +431,7 @@ public final class PlayerOptionsMenuSupport {
         View decor = window.getDecorView();
         if (decor == null || !decor.isShown()) return false;
         if (decor.findViewWithTag(TwitchUi.TAG_KIZU_OWN_DIALOG) != null) return false;
-        if (isQualityPickerTree(decor, 0)) return false;
+        if (isQualityPickerTree(decor, 0) || isVideoStatsTree(decor, 0)) return false;
         if (decor.findViewWithTag(TAG_KIZU_SECTION) != null) {
             lastExplicitGearClickMs = 0L;
             return true;
@@ -491,9 +486,9 @@ public final class PlayerOptionsMenuSupport {
     private static boolean scanAndInjectActivityTree(View root, boolean allowComposeFallback) {
         if (root == null || !root.isShown()) return false;
 
-        // 1. Visible RecyclerView holding player-options rows (never quality picker).
+        // 1. Visible RecyclerView holding player-options rows (never quality picker or video stats).
         View optionsRv = findOptionsRecyclerView(root, 0, false);
-        if (optionsRv != null && !isQualityPickerTree(optionsRv, 0)) {
+        if (optionsRv != null && !isQualityPickerTree(optionsRv, 0) && !isVideoStatsTree(optionsRv, 0)) {
             View menuRoot = findMenuRootForDismiss(optionsRv, root);
             if (injectAboveRecyclerView(optionsRv, menuRoot, null)) {
                 lastExplicitGearClickMs = 0L;
@@ -539,6 +534,7 @@ public final class PlayerOptionsMenuSupport {
                     && fl.findViewWithTag(TwitchUi.TAG_KIZU_OWN_DIALOG) == null
                     && !containsPageRootDescendant(fl)
                     && !isQualityPickerTree(fl, 0)
+                    && !isVideoStatsTree(fl, 0)
                     && (allowComposeFallback || hasOptionsRowOrCue(fl))) {
                 if (fl.findViewWithTag(TAG_KIZU_SECTION) == null) {
                     injectAtTopOfFrameSheet(fl, fl, null);
@@ -551,7 +547,8 @@ public final class PlayerOptionsMenuSupport {
         // 5. Newly-appeared inline ComposeView sheet right after an explicit gear button tap.
         if (allowComposeFallback) {
             View newComposeSheet = findNewlyShownComposePanel(root, 0);
-            if (newComposeSheet != null && !isQualityPickerTree(newComposeSheet, 0)) {
+            if (newComposeSheet != null && !isQualityPickerTree(newComposeSheet, 0)
+                    && !isVideoStatsTree(newComposeSheet, 0)) {
                 attachFloatingBarForTarget(root, newComposeSheet, newComposeSheet);
                 lastExplicitGearClickMs = 0L;
                 return true;
@@ -648,7 +645,7 @@ public final class PlayerOptionsMenuSupport {
      */
     private static void injectAtEndOfLinearLayout(LinearLayout list, View menuRoot, Dialog dialog) {
         if (list == null || list instanceof RadioGroup || list.findViewWithTag(TAG_KIZU_SECTION) != null) return;
-        if (isQualityPickerTree(list, 0)) return;
+        if (isQualityPickerTree(list, 0) || isVideoStatsTree(list, 0)) return;
         if (dialog == null && (isForbiddenActivityHost(list) || containsPageRootDescendant(list))) return;
         Context ctx = list.getContext();
         RowStyle style = sampleRowStyle(list, null);
@@ -664,6 +661,7 @@ public final class PlayerOptionsMenuSupport {
      */
     private static void injectAtTopOfFrameSheet(FrameLayout sheet, View menuRoot, Dialog dialog) {
         if (sheet == null || sheet.findViewWithTag(TAG_KIZU_SECTION) != null) return;
+        if (isQualityPickerTree(sheet, 0) || isVideoStatsTree(sheet, 0)) return;
         if (dialog == null && containsPageRootDescendant(sheet)) return;
         Context ctx = sheet.getContext();
         RowStyle style = sampleRowStyle(sheet, null);
@@ -1089,7 +1087,7 @@ public final class PlayerOptionsMenuSupport {
 
     private static boolean hasOptionsRowOrCue(ViewGroup list) {
         if (list == null || list instanceof RadioGroup || containsPageRootDescendant(list)
-                || isQualityPickerTree(list, 0)) return false;
+                || isQualityPickerTree(list, 0) || isVideoStatsTree(list, 0)) return false;
         if (videoDebugInfoId != 0) {
             View stats = list.findViewById(videoDebugInfoId);
             if (stats != null && stats.isShown() && stats.getWidth() > 0 && stats.getHeight() > 0) {
@@ -1098,6 +1096,38 @@ public final class PlayerOptionsMenuSupport {
         }
         return countPlayerOptionsCues(list, 0, 5) >= 2
                 || hasExplicitSettingsMenuChildId(list, 0, 4);
+    }
+
+    /** Excludes Twitch's Video Stats / debug info overlay panel so options rows never appear inside it. */
+    private static boolean isVideoStatsTree(View view, int depth) {
+        if (view == null || !view.isShown() || depth > 8) return false;
+        String idName = resourceEntryName(view);
+        if (idName.contains("debug_panel")
+                || idName.contains("debug_list")
+                || idName.contains("video_debug_panel")
+                || idName.contains("video_debug_list")
+                || idName.contains("video_stats")) {
+            return true;
+        }
+        if (view instanceof TextView tv) {
+            CharSequence cs = tv.getText();
+            if (cs != null && cs.length() >= 3 && cs.length() <= 64) {
+                String s = cs.toString().trim().toLowerCase(Locale.ROOT);
+                if (s.contains("kbps") || s.contains("bitrate") || s.contains("dropped frames")
+                        || s.contains("ビットレート") || s.contains("ドロップしたフレーム")
+                        || s.contains("バッファサイズ") || s.contains("buffer size")
+                        || s.contains("latency to broadcaster") || s.contains("配信者までの遅延")
+                        || s.contains("playback rate") || s.contains("コーデック")) {
+                    return true;
+                }
+            }
+        }
+        if (view instanceof ViewGroup vg) {
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                if (isVideoStatsTree(vg.getChildAt(i), depth + 1)) return true;
+            }
+        }
+        return false;
     }
 
     private static boolean isQualityPickerTree(View view, int depth) {
