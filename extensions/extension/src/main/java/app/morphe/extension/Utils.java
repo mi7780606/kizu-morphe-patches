@@ -49,7 +49,6 @@ public final class Utils {
                 @Override public void onActivityStarted(Activity activity) {
                     startedActivities++;
                     currentActivity = activity;
-                    try { DefaultFollowing.onActivityStarted(activity); } catch (Throwable ignored) {}
                     try { LandscapeChatPatch.onActivityStarted(activity); } catch (Throwable ignored) {}
                     try { HypeTrainHider.onActivityStarted(activity); } catch (Throwable ignored) {}
                     try { KizuUiTweaks.onActivityStarted(activity); } catch (Throwable ignored) {}

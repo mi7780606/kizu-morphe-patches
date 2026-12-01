@@ -39,8 +39,8 @@ public final class NetworkQualityManager {
     private static final String IVS_PKG = "com.amazonaws.ivs.player.";
 
     private static final long NATIVE_POLL_INTERVAL_MS = 200L;
-    private static final int NATIVE_MAX_POLL_ATTEMPTS = 45;
-    private static final long STALE_QUALITY_GUARD_MS = 320L;
+    private static final int NATIVE_MAX_POLL_ATTEMPTS = 8;
+    private static final long STALE_QUALITY_GUARD_MS = 260L;
 
     public static final String[] PRESET_VALUES = {
             "auto",
@@ -322,6 +322,87 @@ public final class NetworkQualityManager {
             lastDispatchedNetwork = type;
             applyToAllActivePlayers(type, presetFor(type), false);
         });
+    }
+
+    /**
+     * Direct verified hook from {@code Lska;->c0(Lvgs;Lsvt;)V} whenever Twitch's IVS wrapper loads
+     * a new stream/VOD/clip. Immediately binds both handles with zero reflection field scanning.
+     */
+    public static void onSkaStreamLoad(Object skaWrapper, Object ivsMediaPlayer) {
+        ensureInitialized();
+        if (skaWrapper != null) {
+            lastNativeWrapper = new WeakReference<>(skaWrapper);
+            try { BackgroundAudioPlayer.registerNativeSka(skaWrapper); } catch (Throwable ignored) {}
+        }
+        if (ivsMediaPlayer != null) {
+            lastNativeIvsPlayer = new WeakReference<>(ivsMediaPlayer);
+        }
+        streamLoadSeq++;
+        lastStreamUriAtMs = SystemClock.uptimeMillis();
+        streamQualityPending = true;
+        manualAudioOnly = false;
+        updateCachedAudioOnly(false);
+        activePollGeneration++;
+    }
+
+    /**
+     * Direct verified hook from {@code Ltv/twitch/android/shared/player/core/a;->onStateChanged}
+     * on IVS {@code READY} right after Twitch parses qualities and right before {@code Player.play()}.
+     */
+    public static void onSkaReady(Object skaWrapper, Object ivsMediaPlayer) {
+        ensureInitialized();
+        if (skaWrapper != null) {
+            lastNativeWrapper = new WeakReference<>(skaWrapper);
+            try { BackgroundAudioPlayer.registerNativeSka(skaWrapper); } catch (Throwable ignored) {}
+        }
+        if (ivsMediaPlayer != null) {
+            lastNativeIvsPlayer = new WeakReference<>(ivsMediaPlayer);
+        }
+        if (!isEnabled() || manualAudioOnly || !streamQualityPending) return;
+        applyEventDrivenQuality(skaWrapper, ivsMediaPlayer, "READY");
+    }
+
+    /**
+     * Direct verified hook from {@code Lska;->p(Lmnt;)V} on every wrapper state transition.
+     */
+    public static void onSkaStateChanged(Object skaWrapper, Object mntState) {
+        if (skaWrapper != null) {
+            lastNativeWrapper = new WeakReference<>(skaWrapper);
+            try { BackgroundAudioPlayer.registerNativeSka(skaWrapper); } catch (Throwable ignored) {}
+        }
+        String stateName = mntState == null ? "" : mntState.toString();
+        if ("PLAYING".equals(stateName)) {
+            try { BackgroundAudioPlayer.onNativeSkaPlaying(); } catch (Throwable ignored) {}
+            ensureInitialized();
+            if (isEnabled() && !manualAudioOnly && streamQualityPending) {
+                Object ivs = resolveActiveNativeIvs();
+                applyEventDrivenQuality(skaWrapper, ivs, "PLAYING");
+            }
+        }
+    }
+
+    private static void applyEventDrivenQuality(Object wrapper, Object ivs, String triggerState) {
+        if (ivs == null) return;
+        NetworkType net = currentNetworkType();
+        lastDispatchedNetwork = net;
+        String preset = presetFor(net);
+        String applied = applyQualityToNativeAndIvs(wrapper, ivs, preset);
+        if (applied != null) {
+            lastAppliedStreamSeq = streamLoadSeq;
+            streamQualityPending = false;
+            Log.i(TAG, "Applied native stream quality (" + triggerState + "): " + applied
+                    + " (preset=" + preset + ", network=" + net + ")");
+            // Single lightweight verify pass in case Twitch's async Rx presenter writes a saved quality once.
+            final int seq = streamLoadSeq;
+            MAIN.postDelayed(() -> {
+                if (seq != streamLoadSeq || !isEnabled() || manualAudioOnly) return;
+                Object curIvs = resolveActiveNativeIvs();
+                Object curWrapper = lastNativeWrapper.get();
+                if (curIvs != null) {
+                    applyQualityToNativeAndIvs(curWrapper, curIvs, presetFor(currentNetworkType()));
+                }
+            }, 750L);
+        }
     }
 
     /** Called from {@code BlockAdsPatch.overrideStreamUri} whenever a new live stream URL is built. */

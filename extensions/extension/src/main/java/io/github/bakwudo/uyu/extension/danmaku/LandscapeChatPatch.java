@@ -3,15 +3,12 @@ package io.github.bakwudo.uyu.extension.danmaku;
 import android.app.Activity;
 import android.content.res.Configuration;
 import android.graphics.Rect;
-import android.os.Handler;
-import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.EditText;
-import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
-import java.util.Locale;
+import java.util.Collections;
+import java.util.Set;
 import java.util.WeakHashMap;
 
 import app.morphe.extension.appearance.HiddenView;
@@ -21,6 +18,9 @@ import io.github.bakwudo.uyu.extension.settings.Settings;
 
 /**
  * Keeps Twitch's landscape chat off and adjusts custom landscape chat width/opacity.
+ * Directly binds Twitch 31.3.1's verified {@code @id/chat_wrapper} (0x7f0b04ad) and
+ * {@code @id/one_chat_overlay_container} (0x7f0b0df0) from {@code theatre_coordinator.xml},
+ * applying immediately on layout/orientation changes without startup polling timers.
  */
 @SuppressWarnings("unused")
 public final class LandscapeChatPatch {
@@ -28,82 +28,104 @@ public final class LandscapeChatPatch {
     private static final String CHAT_HIDDEN = "Hidden";
     private static final String ONE_CHAT_INTRODUCED_KEY = "pref_onechat_education_dialog_shown";
 
-    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Object STATE_LOCK = new Object();
     private static final WeakHashMap<View, Integer> ORIGINAL_WIDTHS = new WeakHashMap<>();
     private static final WeakHashMap<View, Float> ORIGINAL_ALPHAS = new WeakHashMap<>();
-    private static final WeakHashMap<Activity, Boolean> SCHEDULED = new WeakHashMap<>();
-    private static final long[] RETRIES_MS = {0L, 400L, 1200L, 2800L};
+    private static final Set<View> BOUND_PANELS = Collections.newSetFromMap(new WeakHashMap<>());
     private static final String[] CHAT_PANEL_IDS = {"chat_wrapper", "one_chat_overlay_container"};
 
     private LandscapeChatPatch() {}
 
-    /** Apply the landscape chat controls after Twitch has finished building the theatre view. */
+    /**
+     * Direct verified bind called from {@code HidePromotionsPatch.onViewCreated} whenever
+     * {@code theatre_coordinator.xml} ({@code Ld040}) creates {@code @id/chat_wrapper} or
+     * {@code @id/one_chat_overlay_container}.
+     */
+    public static void bindTheatreChatContainer(View chatPanel) {
+        if (chatPanel == null) return;
+        synchronized (BOUND_PANELS) {
+            if (!BOUND_PANELS.add(chatPanel)) {
+                syncPanel(chatPanel);
+                return;
+            }
+        }
+        final WeakReference<View> ref = new WeakReference<>(chatPanel);
+        final boolean[] posted = {false};
+        Runnable syncTask = () -> {
+            posted[0] = false;
+            View v = ref.get();
+            if (v != null && v.isAttachedToWindow()) {
+                syncPanel(v);
+            }
+        };
+        chatPanel.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (!posted[0]) {
+                posted[0] = true;
+                v.post(syncTask);
+            }
+        });
+        chatPanel.post(syncTask);
+    }
+
+    /** Instant check on activity start (no delayed retry polling). */
     public static void onActivityStarted(Activity activity) {
         if (activity == null) return;
         HiddenView.recheckAll();
-        boolean sizeOn = Settings.LANDSCAPE_CHAT_SIZE_ENABLED.get();
-        boolean opacityOn = Settings.LANDSCAPE_CHAT_OPACITY_ENABLED.get();
-        boolean hideInput = Settings.HIDE_LANDSCAPE_CHAT_INPUT.get();
-        if (!sizeOn && !opacityOn && !hideInput) {
+        View root = activity.getWindow() == null ? null : activity.getWindow().getDecorView();
+        if (root == null) return;
+        boolean landscape = root.getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
+        if (!landscape) {
             restoreLandscapeControls();
             return;
         }
-        if (activity.getResources().getConfiguration().orientation != Configuration.ORIENTATION_LANDSCAPE) {
-            restoreLandscapeControls();
-            return;
+        for (String name : CHAT_PANEL_IDS) {
+            int id = Utils.getResourceId(root.getContext(), name, "id");
+            if (id == 0) continue;
+            View panel = root.findViewById(id);
+            if (panel != null) bindTheatreChatContainer(panel);
         }
-        synchronized (SCHEDULED) {
-            if (SCHEDULED.containsKey(activity)) return;
-            SCHEDULED.put(activity, Boolean.TRUE);
-        }
-        final WeakReference<Activity> ref = new WeakReference<>(activity);
-        final boolean[] done = {false};
-        for (long delay : RETRIES_MS) {
-            MAIN.postDelayed(() -> {
-                if (done[0]) return;
-                Activity current = ref.get();
-                if (current == null || current.isFinishing() || current.isDestroyed()) {
-                    done[0] = true;
-                    return;
-                }
-                try {
-                    if (applyLandscapeControls(current)) done[0] = true;
-                } catch (Throwable ex) {
-                    Utils.logError("Landscape chat adjustment failed", ex);
-                }
-            }, delay);
-        }
-        MAIN.postDelayed(() -> {
-            Activity current = ref.get();
-            if (current != null) {
-                synchronized (SCHEDULED) { SCHEDULED.remove(current); }
-            }
-        }, RETRIES_MS[RETRIES_MS.length - 1] + 200L);
     }
 
-    private static boolean applyLandscapeControls(Activity activity) {
-        if (activity.isFinishing() || activity.isDestroyed()) return true;
-        View root = activity.getWindow() == null ? null : activity.getWindow().getDecorView();
-        if (root == null) return false;
-        boolean landscape = root.getResources().getConfiguration().orientation
-                == Configuration.ORIENTATION_LANDSCAPE;
-        boolean sizeOn = Settings.LANDSCAPE_CHAT_SIZE_ENABLED.get();
-        boolean opacityOn = Settings.LANDSCAPE_CHAT_OPACITY_ENABLED.get();
-        boolean hideInput = Settings.HIDE_LANDSCAPE_CHAT_INPUT.get();
-        if (!landscape || (!sizeOn && !opacityOn && !hideInput)) {
-            restoreLandscapeControls();
-            HiddenView.recheckAll();
-            return !landscape || (!sizeOn && !opacityOn && !hideInput);
+    private static void syncPanel(View chat) {
+        if (chat == null) return;
+        try {
+            boolean landscape = chat.getResources().getConfiguration().orientation
+                    == Configuration.ORIENTATION_LANDSCAPE;
+            boolean sizeOn = Settings.LANDSCAPE_CHAT_SIZE_ENABLED.get();
+            boolean opacityOn = Settings.LANDSCAPE_CHAT_OPACITY_ENABLED.get();
+            boolean hideInput = Settings.HIDE_LANDSCAPE_CHAT_INPUT.get();
+            if (!landscape) {
+                restoreLandscapeControls();
+                HiddenView.recheckAll();
+                return;
+            }
+            if (!sizeOn && !opacityOn) {
+                restoreLandscapeControls();
+            } else {
+                View root = chat.getRootView();
+                if (root != null && isLandscapeSidePanel(root, chat)) {
+                    applyToChatView(root, chat, sizeOn, opacityOn);
+                }
+            }
+            if (hideInput) {
+                LandscapeChatInputHider.bindInChatPanel(chat);
+                HiddenView.recheckAll();
+            }
+        } catch (Throwable ex) {
+            Utils.logError("Landscape chat sync failed", ex);
         }
-        View chat = findChatPanel(root);
-        if (chat == null) return false;
-        if (sizeOn || opacityOn) applyToChatView(root, chat, sizeOn, opacityOn);
-        if (hideInput) {
-            LandscapeChatInputHider.bindInChatPanel(chat);
-            HiddenView.recheckAll();
-        }
-        return true;
+    }
+
+    private static boolean isLandscapeSidePanel(View root, View chat) {
+        if (chat == null || !chat.isShown() || root.getWidth() <= 0 || root.getHeight() <= 0) return false;
+        Rect rect = new Rect();
+        if (!chat.getGlobalVisibleRect(rect)) return false;
+        int rootWidth = root.getWidth();
+        int rootHeight = root.getHeight();
+        return rect.width() >= rootWidth * 0.12f
+                && rect.width() <= rootWidth * 0.80f
+                && rect.height() >= rootHeight * 0.35f
+                && rect.right >= rootWidth * 0.80f;
     }
 
     private static void applyToChatView(View root, View chat, boolean sizeOn, boolean opacityOn) {
@@ -154,80 +176,6 @@ public final class LandscapeChatPatch {
         }
     }
 
-    private static View findChatPanel(View root) {
-        if (!(root instanceof ViewGroup) || root.getWidth() <= 0 || root.getHeight() <= 0) return null;
-        int rootWidth = root.getWidth();
-        int rootHeight = root.getHeight();
-        Rect rect = new Rect();
-        for (String name : CHAT_PANEL_IDS) {
-            int id = Utils.getResourceId(root.getContext(), name, "id");
-            if (id == 0) continue;
-            View direct = root.findViewById(id);
-            if (direct != null && direct.isShown() && direct.getGlobalVisibleRect(rect)
-                    && rect.width() >= rootWidth * 0.15f && rect.width() <= rootWidth * 0.75f
-                    && rect.height() >= rootHeight * 0.35f && rect.right >= rootWidth * 0.80f) {
-                return direct;
-            }
-        }
-        Candidate best = new Candidate();
-        collectCandidates((ViewGroup) root, rootWidth, rootHeight, rect, best);
-        return best.view;
-    }
-
-    private static void collectCandidates(
-            ViewGroup group, int rootWidth, int rootHeight, Rect r, Candidate best) {
-        for (int i = 0; i < group.getChildCount(); i++) {
-            View child = group.getChildAt(i);
-            if (child == null || child.getVisibility() != View.VISIBLE) continue;
-            if (child instanceof ViewGroup childGroup) {
-                if (child.getGlobalVisibleRect(r)
-                        && r.width() >= rootWidth * 0.15f && r.width() <= rootWidth * 0.75f
-                        && r.height() >= rootHeight * 0.35f && r.right >= rootWidth * 0.80f
-                        && containsChatSignal(child, 0)) {
-                    float score = (r.right / (float) rootWidth) * 4f
-                            + r.width() / (float) rootWidth
-                            + r.height() / (float) rootHeight;
-                    if (score > best.score) {
-                        best.score = score;
-                        best.view = child;
-                    }
-                    continue;
-                }
-                collectCandidates(childGroup, rootWidth, rootHeight, r, best);
-            }
-        }
-    }
-
-    private static boolean containsChatSignal(View view, int depth) {
-        if (view == null || depth > 12) return false;
-        String className = view.getClass().getName().toLowerCase(Locale.ROOT);
-        if (className.contains("chat")) return true;
-        if (containsChatWord(view.getContentDescription())) return true;
-        if (view instanceof TextView tv) {
-            if (containsChatWord(tv.getText()) || containsChatWord(tv.getHint())) return true;
-        }
-        if (view instanceof EditText et && containsChatWord(et.getHint())) return true;
-        if (view instanceof ViewGroup group) {
-            for (int i = 0; i < group.getChildCount(); i++) {
-                if (containsChatSignal(group.getChildAt(i), depth + 1)) return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean containsChatWord(CharSequence value) {
-        if (value == null) return false;
-        String text = value.toString().toLowerCase(Locale.ROOT);
-        return text.contains("send a message") || text.contains("send message")
-                || text.equals("chat") || text.contains("chat message")
-                || text.contains("chat input");
-    }
-
-    private static final class Candidate {
-        View view;
-        float score = -Float.MAX_VALUE;
-    }
-
     public static String overridePreference(String key) {
         if (!LANDSCAPE_CHAT_MODE_KEY.equals(key)) return null;
         return Settings.DANMAKU_HIDE_LANDSCAPE_CHAT.get() ? CHAT_HIDDEN : null;
@@ -264,13 +212,11 @@ public final class LandscapeChatPatch {
             if (sizeOn || opacityOn || hideInput) {
                 View decor = root.getRootView();
                 if (decor != null) {
-                    View chat = findChatPanel(decor);
-                    if (chat != null) {
-                        if (sizeOn || opacityOn) applyToChatView(decor, chat, sizeOn, opacityOn);
-                        if (hideInput) {
-                            LandscapeChatInputHider.bindInChatPanel(chat);
-                            HiddenView.recheckAll();
-                        }
+                    for (String name : CHAT_PANEL_IDS) {
+                        int id = Utils.getResourceId(decor.getContext(), name, "id");
+                        if (id == 0) continue;
+                        View chat = decor.findViewById(id);
+                        if (chat != null) bindTheatreChatContainer(chat);
                     }
                 }
             }

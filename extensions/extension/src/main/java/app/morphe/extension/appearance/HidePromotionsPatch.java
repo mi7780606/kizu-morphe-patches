@@ -62,6 +62,18 @@ public final class HidePromotionsPatch {
                     view -> Settings.HIDE_SUBSCRIPTION_PROMOTIONS.get(), false),
             new Target("stories_shelf",
                     view -> Settings.HIDE_STORIES.get(), true),
+            new Target("stories_shelf_compose",
+                    view -> Settings.HIDE_STORIES.get(), true),
+            new Target("stories_shelf_container",
+                    view -> Settings.HIDE_STORIES.get(), true),
+            new Target("stories_shelf_gesture_interceptor_overlay",
+                    view -> Settings.HIDE_STORIES.get(), true),
+            new Target("stories_shelf_separator_highlight_stroke",
+                    view -> Settings.HIDE_STORIES.get(), true),
+            new Target("stories_button",
+                    view -> Settings.HIDE_STORIES.get(), true),
+            new Target("stories_button_xml",
+                    view -> Settings.HIDE_STORIES.get(), true),
     };
 
     private static final int MAX_RETAINED_LISTS = 8;
@@ -243,6 +255,20 @@ public final class HidePromotionsPatch {
                 if (msgInput != null) EmoteAutocomplete.attachDirectly(msgInput);
             }
             LandscapeChatInputHider.bindInViewTree(root);
+            int chatWrapperId = Utils.getResourceId(context, "chat_wrapper", "id");
+            if (chatWrapperId != 0) {
+                View chatWrapper = root.findViewById(chatWrapperId);
+                if (chatWrapper != null) {
+                    io.github.bakwudo.uyu.extension.danmaku.LandscapeChatPatch.bindTheatreChatContainer(chatWrapper);
+                }
+            }
+            int oneChatOverlayId = Utils.getResourceId(context, "one_chat_overlay_container", "id");
+            if (oneChatOverlayId != 0) {
+                View oneChatOverlay = root.findViewById(oneChatOverlayId);
+                if (oneChatOverlay != null) {
+                    io.github.bakwudo.uyu.extension.danmaku.LandscapeChatPatch.bindTheatreChatContainer(oneChatOverlay);
+                }
+            }
             BottomCreateButtonHider.bindInTree(root);
 
             for (Target target : TARGETS) {

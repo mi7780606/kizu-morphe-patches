@@ -90,8 +90,10 @@ public final class BackgroundAudioPlayer {
     private static WeakReference<TextView> curtainStatusRef = new WeakReference<>(null);
     private static WeakReference<TextView> curtainPauseBtnRef = new WeakReference<>(null);
     private static WeakReference<Activity> hostActivityRef = new WeakReference<>(null);
+    private static WeakReference<Object> nativeSkaRef = new WeakReference<>(null);
     private static volatile PictureInPictureParams lastAutoEnterPipParams;
     private static volatile boolean hadDisabledPip;
+    private static volatile boolean restorePipOnPlaying;
 
     private static final Runnable POLL_RUNNABLE = BackgroundAudioPlayer::pollIvsState;
 
@@ -334,6 +336,31 @@ public final class BackgroundAudioPlayer {
         }
     }
 
+    public static void registerNativeSka(Object skaWrapper) {
+        if (skaWrapper != null) {
+            nativeSkaRef = new WeakReference<>(skaWrapper);
+        }
+    }
+
+    /** Called directly from verified {@code Lska;->p(PLAYING)} when native video resumes. */
+    public static void onNativeSkaPlaying() {
+        if (active) return;
+        if (restorePipOnPlaying || hadDisabledPip) {
+            restorePipOnPlaying = false;
+            MAIN.post(BackgroundAudioPlayer::restoreAutoPipOnActivity);
+        }
+    }
+
+    private static void invokeSkaMethod(String methodName) {
+        Object ska = nativeSkaRef.get();
+        if (ska == null) return;
+        try {
+            Method m = ska.getClass().getDeclaredMethod(methodName);
+            m.setAccessible(true);
+            m.invoke(ska);
+        } catch (Throwable ignored) {}
+    }
+
     public static void stop(boolean resumeNative) {
         if (!active && ivsPlayer == null && fallbackPlayer == null) {
             if (resumeNative) {
@@ -352,10 +379,11 @@ public final class BackgroundAudioPlayer {
             removeCurtain();
             BackgroundAudioService.stopService(Utils.getContext());
             if (resumeNative) {
+                restorePipOnPlaying = true;
                 try { BlockAdsPatch.resumeNativePlayback(); } catch (Throwable ignored) {}
+                invokeSkaMethod("start");
                 restoreAutoPipOnActivity();
                 MAIN.postDelayed(BackgroundAudioPlayer::restoreAutoPipOnActivity, 350L);
-                MAIN.postDelayed(BackgroundAudioPlayer::restoreAutoPipOnActivity, 900L);
             } else {
                 try { BlockAdsPatch.setNativePlaybackSuppressed(false); } catch (Throwable ignored) {}
             }

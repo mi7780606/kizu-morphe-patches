@@ -1,6 +1,7 @@
 package io.github.bakwudo.uyu.patches.twitch.appearance
 
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.BytecodePatchContext
@@ -19,10 +20,12 @@ import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
 import io.github.bakwudo.uyu.patches.twitch.shared.EXTENSION_PACKAGE
 import io.github.bakwudo.uyu.patches.twitch.shared.sharedExtensionPatch
+import io.github.bakwudo.uyu.patches.util.addInstructionsAtControlFlowLabel
 import org.w3c.dom.Element
 
 private const val OPTIONS_SUPPORT = "$EXTENSION_PACKAGE/appearance/PlayerOptionsMenuSupport;"
 private const val BG_AUDIO_PLAYER = "$EXTENSION_PACKAGE/player/BackgroundAudioPlayer;"
+private const val NET_QUALITY_MGR = "$EXTENSION_PACKAGE/player/NetworkQualityManager;"
 private const val BG_AUDIO_SERVICE_CLASS = "app.morphe.extension.player.BackgroundAudioService"
 
 // Verified Twitch Android 31.3.1 (3103016) base.apk resource ID for @string/options_title.
@@ -90,7 +93,94 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
     execute {
         hookClassicStreamSettingsAttach()
         hookComposeStreamSettingsSheet()
+        hookSkaNativePlayerLifecycle()
+        hookTheatrePipController()
         hookPictureInPictureCalls()
+    }
+}
+
+/**
+ * Event-driven Twitch 31.3.1 native IVS wrapper (`Lska;`) & `Player.Listener`
+ * (`Ltv/twitch/android/shared/player/core/a;`) hooks for instant auto-quality and deterministic
+ * Audio-Only / PiP state synchronization (replaces 9s polling loops).
+ */
+private fun BytecodePatchContext.hookSkaNativePlayerLifecycle() {
+    val skaClass = mutableClassDefBy("Lska;")
+
+    // 1. Lska;->c0(Lvgs;Lsvt;)V (regs=10, ins=3, outs=3 -> v0 free at entry, p0=v7)
+    skaClass.methods.singleOrNull {
+        it.name == "c0" &&
+            it.parameterTypes.size == 2 &&
+            it.parameterTypes[0].toString() == "Lvgs;" &&
+            it.parameterTypes[1].toString() == "Lsvt;" &&
+            it.returnType == "V"
+    }?.addInstructions(
+        0,
+        """
+        iget-object v0, p0, Lska;->t:Lcom/amazonaws/ivs/player/MediaPlayer;
+        invoke-static { p0, v0 }, $NET_QUALITY_MGR->onSkaStreamLoad(Ljava/lang/Object;Ljava/lang/Object;)V
+        """.trimIndent(),
+    )
+
+    // 2. Lska;->p(Lmnt;)V (regs=3, ins=2, outs=2 -> p0=v1, p1=v2)
+    skaClass.methods.singleOrNull {
+        it.name == "p" &&
+            it.parameterTypes.size == 1 &&
+            it.parameterTypes[0].toString() == "Lmnt;" &&
+            it.returnType == "V"
+    }?.addInstructions(
+        0,
+        "invoke-static { p0, p1 }, $NET_QUALITY_MGR->onSkaStateChanged(Ljava/lang/Object;Ljava/lang/Object;)V",
+    )
+
+    // 3. Ltv/twitch/android/shared/player/core/a;->onStateChanged(Player$State)V
+    //    Verified at 0x005c: invoke-interface {v3}, Player;->play()V (v2=Lska, v3=MediaPlayer,
+    //    target of 0x0057 if-eqz -> use addInstructionsAtControlFlowLabel).
+    val listenerClass = mutableClassDefBy("Ltv/twitch/android/shared/player/core/a;")
+    val onStateChanged = listenerClass.methods.singleOrNull {
+        it.name == "onStateChanged" &&
+            it.parameterTypes.size == 1 &&
+            it.parameterTypes[0].toString() == "Lcom/amazonaws/ivs/player/Player\$State;" &&
+            it.returnType == "V"
+    }
+    if (onStateChanged != null) {
+        val playIdx = onStateChanged.instructions.indexOfFirst { insn ->
+            if (insn.opcode != Opcode.INVOKE_INTERFACE) return@indexOfFirst false
+            val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: return@indexOfFirst false
+            ref.definingClass == "Lcom/amazonaws/ivs/player/Player;" && ref.name == "play" && ref.parameterTypes.isEmpty()
+        }
+        if (playIdx >= 0) {
+            onStateChanged.addInstructionsAtControlFlowLabel(
+                playIdx,
+                "invoke-static { v2, v3 }, $NET_QUALITY_MGR->onSkaReady(Ljava/lang/Object;Ljava/lang/Object;)V",
+            )
+        }
+    }
+}
+
+/**
+ * Direct guard on Twitch 31.3.1's `TheatrePipController` (`tryEnterPip`, `enterNow`,
+ * `enterOnUserLeave`) so RN/Vertical Theatre PiP is suppressed at source while Audio-Only is active.
+ */
+private fun BytecodePatchContext.hookTheatrePipController() {
+    val pipClass = classDefByOrNull(
+        "Ltv/twitch/android/feature/discovery/feed/rn/theatre/TheatrePipController;",
+    ) ?: return
+    val mutablePip = mutableClassDefBy(pipClass.type)
+    val targetNames = setOf("tryEnterPip", "enterNow", "enterOnUserLeave")
+    mutablePip.methods.filter { it.name in targetNames && it.returnType == "Z" }.forEach { method ->
+        method.addInstructionsWithLabels(
+            0,
+            """
+            invoke-static {}, $BG_AUDIO_PLAYER->isActive()Z
+            move-result v0
+            if-eqz v0, :kizu_pip_allow
+            const/4 v0, 0x0
+            return v0
+            :kizu_pip_allow
+            nop
+            """.trimIndent(),
+        )
     }
 }
 

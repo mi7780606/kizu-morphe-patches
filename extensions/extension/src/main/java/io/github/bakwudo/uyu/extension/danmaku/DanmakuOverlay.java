@@ -60,6 +60,8 @@ final class DanmakuOverlay {
     private final Rect buttonRect = new Rect();
     private final ViewTreeObserver.OnPreDrawListener preDrawSync = this::onControlsPreDraw;
     private final Runnable audioOnlyListener = this::syncAudioOnlyState;
+    private final View[] cachedTopButtons = new View[TOP_BUTTONS.length];
+    private View cachedBackButton;
     private ViewTreeObserver controlsObserver;
     private volatile boolean active;
     private int lastValidOffset = -1;
@@ -309,9 +311,28 @@ final class DanmakuOverlay {
         updateButton(available);
     }
 
+    private View resolveBackButton() {
+        View v = cachedBackButton;
+        if (v != null && v.isAttachedToWindow()) return v;
+        if (backButtonId == 0) return null;
+        v = controls.findViewById(backButtonId);
+        cachedBackButton = v;
+        return v;
+    }
+
+    private View resolveTopButton(int index) {
+        int id = topButtonIds[index];
+        if (id == 0) return null;
+        View v = cachedTopButtons[index];
+        if (v != null && v.isAttachedToWindow()) return v;
+        v = controls.findViewById(id);
+        cachedTopButtons[index] = v;
+        return v;
+    }
+
     private boolean onControlsPreDraw() {
         try {
-            View backButton = backButtonId != 0 ? controls.findViewById(backButtonId) : null;
+            View backButton = resolveBackButton();
             boolean controlsShown = backButton != null && backButton.isShown();
             float controlsAlpha = controlsShown ? resolveControlsAlpha(backButton) : 0f;
             boolean audioOnlyButtonEnabled = KizuSettings.AUDIO_ONLY_BUTTON.get();
@@ -347,9 +368,10 @@ final class DanmakuOverlay {
 
     private int computeAnchorLeft() {
         int left = Integer.MAX_VALUE;
-        for (int id : topButtonIds) {
+        for (int i = 0; i < topButtonIds.length; i++) {
+            int id = topButtonIds[i];
             if (id == 0 || isSkippedHiddenTopButton(id)) continue;
-            View view = controls.findViewById(id);
+            View view = resolveTopButton(i);
             if (view == null || !view.isShown() || view.getWidth() <= 0) continue;
             buttonRect.set(0, 0, view.getWidth(), view.getHeight());
             controls.offsetDescendantRectToMyCoords(view, buttonRect);
@@ -377,7 +399,7 @@ final class DanmakuOverlay {
 
     private boolean updateButton(boolean available) {
         attachControlsObserver();
-        View backButton = backButtonId != 0 ? controls.findViewById(backButtonId) : null;
+        View backButton = resolveBackButton();
         boolean controlsShown = backButton != null && backButton.isShown();
         boolean audioOnlyButtonEnabled = KizuSettings.AUDIO_ONLY_BUTTON.get();
         boolean multiButtonEnabled = KizuSettings.MULTI_STREAM_BUTTON.get();
@@ -410,9 +432,10 @@ final class DanmakuOverlay {
 
         View template = null;
         int left = Integer.MAX_VALUE;
-        for (int id : topButtonIds) {
+        for (int i = 0; i < topButtonIds.length; i++) {
+            int id = topButtonIds[i];
             if (id == 0) continue;
-            View view = controls.findViewById(id);
+            View view = resolveTopButton(i);
             if (view == null) continue;
             if (id == settingsButtonId) {
                 template = view;

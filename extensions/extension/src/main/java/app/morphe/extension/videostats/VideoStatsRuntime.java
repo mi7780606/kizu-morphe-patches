@@ -10,35 +10,29 @@ import java.util.concurrent.ConcurrentHashMap;
 
 import app.morphe.extension.settings.Settings;
 
-/** Reads the same VideoStats model and factory used by Twitch's own video-statistics UI. */
+/**
+ * Reads Twitch's own {@code VideoStats} model via the build-time-verified synthetic bridge
+ * {@code kizuCreateVideoStats(View)} injected onto {@code Lsl2;} by {@code VideoStatsPatch}.
+ */
 public final class VideoStatsRuntime {
     private static final String TAG = "KizuVideoStats";
     private static volatile WeakReference<Object> playerContext = new WeakReference<>(null);
     private static volatile Object latestStats;
     private static volatile boolean loggedFailure;
-
-    private static volatile Class<?> cachedPlayerType;
-    private static volatile Class<?> cachedPresenterType;
-    private static volatile Method cachedFactoryMethod;
+    private static volatile Method cachedBridgeMethod;
     private static final ConcurrentHashMap<String, Method> METHOD_CACHE = new ConcurrentHashMap<>();
 
     private VideoStatsRuntime() {}
 
     public static void bindPlayerContext(Object candidate) {
         if (candidate == null) return;
-        Class<?> type = candidate.getClass();
-        while (type != null) {
-            if ("sl2".equals(type.getName())) {
-                Object previous = playerContext.get();
-                if (previous != candidate) {
-                    latestStats = null;
-                    loggedFailure = false;
-                }
-                playerContext = new WeakReference<>(candidate);
-                return;
-            }
-            type = type.getSuperclass();
+        Object previous = playerContext.get();
+        if (previous != candidate) {
+            latestStats = null;
+            loggedFailure = false;
+            cachedBridgeMethod = null;
         }
+        playerContext = new WeakReference<>(candidate);
     }
 
     public static boolean enabled() {
@@ -53,32 +47,12 @@ public final class VideoStatsRuntime {
         Object controller = playerContext.get();
         if (controller == null || displayView == null) return latestStats != null;
         try {
-            Object player = invokeNoArgs(controller, "x2");
-            Object presenter = invokeNoArgs(controller, "R0");
-            Object quality = invokeNoArgs(controller, "s1");
-            if (player == null || presenter == null) return latestStats != null;
-
-            Class<?> playerType = cachedPlayerType;
-            Class<?> presenterType = cachedPresenterType;
-            Method factory = cachedFactoryMethod;
-            if (playerType == null || presenterType == null || factory == null) {
-                ClassLoader loader = controller.getClass().getClassLoader();
-                playerType = Class.forName("ska", true, loader);
-                presenterType = Class.forName("lvt", true, loader);
-                Class<?> factoryType = Class.forName("u480", true, loader);
-                factory = factoryType.getDeclaredMethod(
-                        "a", playerType, presenterType, View.class, String.class);
-                factory.setAccessible(true);
-                cachedPlayerType = playerType;
-                cachedPresenterType = presenterType;
-                cachedFactoryMethod = factory;
+            Method bridge = cachedBridgeMethod;
+            if (bridge == null) {
+                bridge = controller.getClass().getMethod("kizuCreateVideoStats", View.class);
+                cachedBridgeMethod = bridge;
             }
-            if (!playerType.isInstance(player) || !presenterType.isInstance(presenter)) {
-                return latestStats != null;
-            }
-
-            Object fresh = factory.invoke(null, player, presenter, displayView,
-                    quality == null ? "" : String.valueOf(quality));
+            Object fresh = bridge.invoke(controller, displayView);
             if (fresh != null) {
                 latestStats = fresh;
                 loggedFailure = false;
@@ -87,30 +61,10 @@ public final class VideoStatsRuntime {
         } catch (Throwable error) {
             if (!loggedFailure) {
                 loggedFailure = true;
-                Log.w(TAG, "Twitch's VideoStats factory is not ready yet.", error);
+                Log.w(TAG, "Twitch's VideoStats bridge is not ready yet.", error);
             }
         }
         return latestStats != null;
-    }
-
-    private static Object invokeNoArgs(Object target, String name) throws Exception {
-        Class<?> orig = target.getClass();
-        String key = orig.getName() + "#" + name;
-        Method cached = METHOD_CACHE.get(key);
-        if (cached != null) return cached.invoke(target);
-
-        Class<?> type = orig;
-        while (type != null) {
-            try {
-                Method method = type.getDeclaredMethod(name);
-                method.setAccessible(true);
-                METHOD_CACHE.putIfAbsent(key, method);
-                return method.invoke(target);
-            } catch (NoSuchMethodException ignored) {
-                type = type.getSuperclass();
-            }
-        }
-        throw new NoSuchMethodException(orig.getName() + "." + name);
     }
 
     private static Object read(Object stats, String getter) {
