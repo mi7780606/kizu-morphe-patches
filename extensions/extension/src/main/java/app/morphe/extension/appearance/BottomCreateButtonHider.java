@@ -16,6 +16,7 @@ import java.util.Set;
 import java.util.WeakHashMap;
 
 import app.morphe.extension.Utils;
+import app.morphe.extension.settings.Setting;
 import app.morphe.extension.settings.Settings;
 
 /**
@@ -169,11 +170,8 @@ public final class BottomCreateButtonHider {
     private static void ensurePrefListener() {
         if (prefListenerRegistered) return;
         try {
-            SharedPreferences prefs = Utils.getPreferences();
-            if (prefs != null) {
-                prefs.registerOnSharedPreferenceChangeListener(PREF_LISTENER);
-                prefListenerRegistered = true;
-            }
+            Setting.addChangeListener(PREF_LISTENER);
+            prefListenerRegistered = true;
         } catch (Throwable ignored) {}
     }
 }
