@@ -6,8 +6,13 @@ import android.os.Looper;
 import android.view.View;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collections;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 import app.morphe.extension.Utils;
 import app.morphe.extension.channelpoints.ChannelPoints;
@@ -35,59 +40,146 @@ public final class BlockAdsPatch {
     /** Nothing listens on port 1, so the connection is refused at once. */
     private static final String BLOCKED_URL = "https://127.0.0.1:1/";
 
+    public static final int SUPPRESS_AUDIO_ONLY = 1;
+    public static final int SUPPRESS_MULTI_VIEW = 1 << 1;
+
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static volatile WeakReference<Object> lastEventPlayer = new WeakReference<>(null);
     private static volatile WeakReference<Object> lastIvsMediaPlayer = new WeakReference<>(null);
-    private static volatile boolean nativePlaybackSuppressed;
+    private static volatile WeakReference<Object> portalPlayerManager = new WeakReference<>(null);
+    private static final Set<Object> suppressedPortalHolders =
+            Collections.newSetFromMap(new WeakHashMap<>());
+
+    private static volatile int suppressionMask;
+    private static volatile boolean mutedBySuppression;
+    private static volatile int resumeGeneration;
     private static volatile String lastLiveChannelLogin;
+    private static volatile String lastVodChannelLogin;
     private static volatile boolean lastStreamIsLive = true;
 
     private BlockAdsPatch() {
     }
 
+    public static boolean isNativePlaybackSuppressed() {
+        return suppressionMask != 0;
+    }
+
+    public static boolean isCurrentStreamVod() {
+        return !lastStreamIsLive;
+    }
+
+    /** Clears an owner's suppression bit synchronously on any thread before UI/player callbacks run. */
+    public static void clearSuppressionBitImmediate(int owner) {
+        suppressionMask &= ~owner;
+    }
+
     /**
-     * Suppresses (mutes and pauses) Twitch's underlying native stream player while dedicated
-     * Multi-View is open so its audio never overlaps the multi-stream slots.
+     * Acquires owner-tagged suppression (mute + pause) over Twitch's native stream players
+     * ({@code Lska} Classic/Mini-player AND {@code Lqzq}/{@code Lxqt} Vertical/Portal player).
      */
-    public static void setNativePlaybackSuppressed(boolean suppressed) {
-        nativePlaybackSuppressed = suppressed;
+    public static void acquireNativeSuppression(int owner) {
+        suppressionMask |= owner;
+        resumeGeneration++;
+        runOnMain(BlockAdsPatch::enforceNativeSuppressionNow);
+    }
+
+    /** Re-enforces pause + mute immediately if any mode currently owns native suppression. */
+    public static void enforceNativeSuppressionNow() {
+        if (suppressionMask == 0) return;
+        try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
+        try { AdBlockOverlay.endAll(); } catch (Throwable ignored) {}
+
         Object eventPlayer = lastEventPlayer.get();
         Object ivsPlayer = lastIvsMediaPlayer.get();
+        if (eventPlayer != null) {
+            boolean alreadyUserMuted = readBooleanField(eventPlayer, "k", false);
+            if (!alreadyUserMuted) {
+                mutedBySuppression = true;
+            }
+            try { PlayerEvents.setMuted(eventPlayer, true); } catch (Throwable ignored) {}
+            invokeNoArg(eventPlayer, "pause");
+        }
+        if (ivsPlayer != null) {
+            if (!mutedBySuppression) {
+                float curVol = invokeFloatGetter(ivsPlayer, "getVolume", 1f);
+                if (curVol > 0.01f) mutedBySuppression = true;
+            }
+            invokeFloatArg(ivsPlayer, "setVolume", 0f);
+            invokeNoArg(ivsPlayer, "pause");
+        }
+        suppressPortalPlayers();
+    }
+
+    /**
+     * Releases an owner's suppression bit. Only unmutes/resumes once ALL owners have released.
+     * Always restores unmuted state if Kizu muted the player, preventing stuck-muted streams.
+     */
+    public static void releaseNativeSuppression(int owner, boolean resumePlayback) {
+        suppressionMask &= ~owner;
+        if (suppressionMask != 0) {
+            return;
+        }
+        final int gen = ++resumeGeneration;
+        final boolean fromAudioOnly = (owner & SUPPRESS_AUDIO_ONLY) != 0;
+        runOnMain(() -> {
+            if (suppressionMask != 0 || gen != resumeGeneration) return;
+            restoreNativeMuteState();
+            if (!resumePlayback) return;
+            if (!fromAudioOnly && !hasVisibleNativePlayerView()) return;
+
+            boolean preferLiveReload = fromAudioOnly && lastStreamIsLive;
+            triggerNativeResumeOnce(preferLiveReload);
+            resumePortalPlayers();
+
+            mainHandler.postDelayed(() -> {
+                if (suppressionMask != 0 || gen != resumeGeneration || BackgroundAudioPlayer.isActive()) return;
+                String state = DanmakuPatch.getLastPlayerStateName();
+                if (!"PLAYING".equals(state)) {
+                    boolean reloadNow = lastStreamIsLive && ("STOPPED".equals(state) || "IDLE".equals(state));
+                    triggerNativeResumeOnce(reloadNow);
+                    resumePortalPlayers();
+                    clickPlayControlsFallback();
+                }
+            }, 420L);
+
+            mainHandler.postDelayed(() -> {
+                if (suppressionMask != 0 || gen != resumeGeneration || BackgroundAudioPlayer.isActive()) return;
+                String state = DanmakuPatch.getLastPlayerStateName();
+                if ("PAUSED".equals(state) || "STOPPED".equals(state)) {
+                    triggerNativeResumeOnce(false);
+                    clickPlayControlsFallback();
+                }
+            }, 900L);
+        });
+    }
+
+    /** Legacy wrapper mapped to {@link #SUPPRESS_MULTI_VIEW}. */
+    public static void setNativePlaybackSuppressed(boolean suppressed) {
         if (suppressed) {
-            try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
-            if (eventPlayer != null) {
-                try { PlayerEvents.setMuted(eventPlayer, true); } catch (Throwable ignored) {}
-                invokeNoArg(eventPlayer, "pause");
-            }
-            if (ivsPlayer != null) {
-                invokeFloatArg(ivsPlayer, "setVolume", 0f);
-                invokeNoArg(ivsPlayer, "pause");
-            }
+            acquireNativeSuppression(SUPPRESS_MULTI_VIEW);
+        } else {
+            releaseNativeSuppression(SUPPRESS_MULTI_VIEW, false);
         }
     }
 
     /** Resumes Twitch's native player at the live edge after exiting Audio-Only background playback. */
     public static void resumeNativePlayback() {
-        nativePlaybackSuppressed = false;
-        triggerNativeResumeOnce(true);
+        releaseNativeSuppression(SUPPRESS_AUDIO_ONLY, true);
+    }
 
-        // Follow-up checks in case Twitch's presenter was still transitioning from background/pause.
-        mainHandler.postDelayed(() -> {
-            if (nativePlaybackSuppressed || BackgroundAudioPlayer.isActive()) return;
-            String state = DanmakuPatch.getLastPlayerStateName();
-            if (!"PLAYING".equals(state)) {
-                triggerNativeResumeOnce(true);
-                clickPlayControlsFallback();
+    private static void restoreNativeMuteState() {
+        Object eventPlayer = lastEventPlayer.get();
+        Object ivsPlayer = lastIvsMediaPlayer.get();
+        if (mutedBySuppression) {
+            mutedBySuppression = false;
+            if (eventPlayer != null) {
+                try { PlayerEvents.setMuted(eventPlayer, false); } catch (Throwable ignored) {}
             }
-        }, 250L);
-        mainHandler.postDelayed(() -> {
-            if (nativePlaybackSuppressed || BackgroundAudioPlayer.isActive()) return;
-            String state = DanmakuPatch.getLastPlayerStateName();
-            if ("PAUSED".equals(state) || "STOPPED".equals(state)) {
-                triggerNativeResumeOnce(false);
-                clickPlayControlsFallback();
+            if (ivsPlayer != null) {
+                invokeFloatArg(ivsPlayer, "setVolume", 1f);
             }
-        }, 700L);
+        }
+        restorePortalPlayersMute();
     }
 
     private static void triggerNativeResumeOnce(boolean preferLiveReload) {
@@ -95,7 +187,10 @@ public final class BlockAdsPatch {
         Object ivsPlayer = lastIvsMediaPlayer.get();
         boolean reloaded = false;
         if (eventPlayer != null) {
-            try { PlayerEvents.setMuted(eventPlayer, false); } catch (Throwable ignored) {}
+            if (mutedBySuppression) {
+                mutedBySuppression = false;
+                try { PlayerEvents.setMuted(eventPlayer, false); } catch (Throwable ignored) {}
+            }
             if (preferLiveReload && eventPlayer instanceof NativeReloadHost reloadHost) {
                 try {
                     if (reloadHost.reloadIdentity() != null) {
@@ -108,11 +203,35 @@ public final class BlockAdsPatch {
                 invokeNoArg(eventPlayer, "play");
             }
         }
-        if (ivsPlayer != null) {
-            invokeFloatArg(ivsPlayer, "setVolume", 1f);
-            if (!reloaded) {
-                invokeNoArg(ivsPlayer, "play");
+        if (ivsPlayer != null && !reloaded) {
+            if (!readBooleanField(eventPlayer, "k", false)) {
+                invokeFloatArg(ivsPlayer, "setVolume", 1f);
             }
+            invokeNoArg(ivsPlayer, "play");
+        }
+    }
+
+    private static boolean hasVisibleNativePlayerView() {
+        try {
+            android.app.Activity act = Utils.getCurrentActivity();
+            if (act == null || act.isFinishing() || act.isDestroyed() || act.getWindow() == null) {
+                return false;
+            }
+            View decor = act.getWindow().getDecorView();
+            if (decor == null) return false;
+            int delegateId = Utils.getResourceId(act, "player_view_delegate", "id");
+            if (delegateId != 0) {
+                View pv = decor.findViewById(delegateId);
+                if (pv != null && pv.isAttachedToWindow() && pv.isShown()) return true;
+            }
+            int overlayId = Utils.getResourceId(act, "player_overlay_container", "id");
+            if (overlayId != 0) {
+                View ov = decor.findViewById(overlayId);
+                if (ov != null && ov.isAttachedToWindow() && ov.isShown()) return true;
+            }
+            return hasActivePortalHolder();
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
@@ -122,20 +241,200 @@ public final class BlockAdsPatch {
             if (act == null || act.getWindow() == null) return;
             View decor = act.getWindow().getDecorView();
             if (decor == null) return;
-            String[] playIds = {"twitchpatches_reload_button", "play_pause_wrapper", "pause_play_button", "play_button"};
+            // Verified Twitch 31.3.1 IDs: play_pause_button (0x7f0b0ef4), button_play_pause_toggle (0x7f0b0357).
+            String[] playIds = {
+                    "twitchpatches_reload_button",
+                    "play_pause_button",
+                    "button_play_pause_toggle",
+                    "exo_play_pause"
+            };
             for (String name : playIds) {
                 int id = Utils.getResourceId(act, name, "id");
                 if (id == 0) continue;
                 View btn = decor.findViewById(id);
-                if (btn != null && btn.isAttachedToWindow() && btn.isEnabled()) {
+                if (btn != null && btn.isAttachedToWindow() && btn.isEnabled() && btn.isShown()) {
                     if ("twitchpatches_reload_button".equals(name)) {
-                        if (btn.performClick()) return;
+                        if ("STOPPED".equals(DanmakuPatch.getLastPlayerStateName()) && btn.performClick()) return;
                     } else if ("PAUSED".equals(DanmakuPatch.getLastPlayerStateName())) {
                         if (btn.performClick()) return;
                     }
                 }
             }
         } catch (Throwable ignored) {}
+    }
+
+    // ---- Vertical / Portal Native Video Manager (Lqzq / Lyqt / Lxqt) Coordination ----
+
+    public static void registerPortalPlayerManager(Object qzq) {
+        if (qzq != null) {
+            portalPlayerManager = new WeakReference<>(qzq);
+            if (suppressionMask != 0) {
+                runOnMain(BlockAdsPatch::suppressPortalPlayers);
+            }
+        }
+    }
+
+    public static void onPortalPlayerStateChanged(Object nzqListener, Object ivsState) {
+        if (suppressionMask == 0 || nzqListener == null || ivsState == null) return;
+        String st = ivsState.toString();
+        if ("PLAYING".equals(st) || "READY".equals(st)) {
+            runOnMain(BlockAdsPatch::suppressPortalPlayers);
+        }
+    }
+
+    private static boolean hasActivePortalHolder() {
+        Object qzq = portalPlayerManager.get();
+        if (qzq == null) return false;
+        Object yqt = readObjectField(qzq, "a");
+        if (yqt == null) return false;
+        Map<?, ?> map = invokeMapGetter(yqt, "b");
+        return map != null && !map.isEmpty();
+    }
+
+    private static void suppressPortalPlayers() {
+        Object qzq = portalPlayerManager.get();
+        if (qzq == null) return;
+        Object yqt = readObjectField(qzq, "a");
+        if (yqt == null) return;
+        Map<?, ?> map = invokeMapGetter(yqt, "b");
+        if (map == null || map.isEmpty()) return;
+        for (Object holder : map.values()) {
+            if (holder == null) continue;
+            Object mp = readObjectField(holder, "b");
+            if (mp == null) continue;
+            boolean holderMuted = readBooleanField(holder, "f", true);
+            float vol = invokeFloatGetter(mp, "getVolume", 0f);
+            if (!holderMuted || vol > 0.01f) {
+                synchronized (suppressedPortalHolders) {
+                    suppressedPortalHolders.add(holder);
+                }
+                if (vol > 0.01f) {
+                    writeFloatField(holder, "h", vol);
+                }
+            }
+            invokeFloatArg(mp, "setVolume", 0f);
+            invokeNoArg(mp, "pause");
+        }
+    }
+
+    private static void restorePortalPlayersMute() {
+        Object[] holders;
+        synchronized (suppressedPortalHolders) {
+            if (suppressedPortalHolders.isEmpty()) return;
+            holders = suppressedPortalHolders.toArray();
+            suppressedPortalHolders.clear();
+        }
+        for (Object holder : holders) {
+            if (holder == null) continue;
+            Object mp = readObjectField(holder, "b");
+            if (mp == null) continue;
+            float saved = readFloatField(holder, "h", 1f);
+            if (saved <= 0.01f) saved = 1f;
+            writeBooleanField(holder, "f", false);
+            invokeFloatArg(mp, "setVolume", saved);
+        }
+    }
+
+    private static void resumePortalPlayers() {
+        Object qzq = portalPlayerManager.get();
+        if (qzq == null) return;
+        Object activeIdObj = readObjectField(qzq, "n");
+        Object yqt = readObjectField(qzq, "a");
+        if (yqt == null) return;
+        Map<?, ?> map = invokeMapGetter(yqt, "b");
+        if (map == null || map.isEmpty()) return;
+        Object targetHolder = activeIdObj != null ? map.get(activeIdObj) : null;
+        if (targetHolder == null && map.size() == 1) {
+            targetHolder = map.values().iterator().next();
+        }
+        if (targetHolder != null) {
+            Object mp = readObjectField(targetHolder, "b");
+            if (mp != null) {
+                invokeNoArg(mp, "play");
+            }
+        }
+    }
+
+    private static void runOnMain(Runnable r) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            r.run();
+        } else {
+            mainHandler.post(r);
+        }
+    }
+
+    private static Object readObjectField(Object target, String fieldName) {
+        if (target == null) return null;
+        try {
+            Field f = target.getClass().getDeclaredField(fieldName);
+            f.setAccessible(true);
+            return f.get(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static boolean readBooleanField(Object target, String fieldName, boolean fallback) {
+        if (target == null) return fallback;
+        try {
+            Field f = target.getClass().getDeclaredField(fieldName);
+            f.setAccessible(true);
+            return f.getBoolean(target);
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    private static void writeBooleanField(Object target, String fieldName, boolean value) {
+        if (target == null) return;
+        try {
+            Field f = target.getClass().getDeclaredField(fieldName);
+            f.setAccessible(true);
+            f.setBoolean(target, value);
+        } catch (Throwable ignored) {}
+    }
+
+    private static float readFloatField(Object target, String fieldName, float fallback) {
+        if (target == null) return fallback;
+        try {
+            Field f = target.getClass().getDeclaredField(fieldName);
+            f.setAccessible(true);
+            return f.getFloat(target);
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    private static void writeFloatField(Object target, String fieldName, float value) {
+        if (target == null) return;
+        try {
+            Field f = target.getClass().getDeclaredField(fieldName);
+            f.setAccessible(true);
+            f.setFloat(target, value);
+        } catch (Throwable ignored) {}
+    }
+
+    private static float invokeFloatGetter(Object target, String methodName, float fallback) {
+        if (target == null) return fallback;
+        try {
+            Method m = target.getClass().getMethod(methodName);
+            Object v = m.invoke(target);
+            return v instanceof Number n ? n.floatValue() : fallback;
+        } catch (Throwable ignored) {
+            return fallback;
+        }
+    }
+
+    private static Map<?, ?> invokeMapGetter(Object target, String methodName) {
+        if (target == null) return null;
+        try {
+            Method m = target.getClass().getDeclaredMethod(methodName);
+            m.setAccessible(true);
+            Object v = m.invoke(target);
+            return v instanceof Map<?, ?> map ? map : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static void invokeNoArg(Object target, String name) {
@@ -209,7 +508,9 @@ public final class BlockAdsPatch {
             if (player != null) {
                 lastEventPlayer = new WeakReference<>(player);
                 try { NetworkQualityManager.onNativePlayerEvent(player); } catch (Throwable ignored) {}
-                if (nativePlaybackSuppressed) {
+                if (suppressionMask != 0) {
+                    boolean alreadyUserMuted = readBooleanField(player, "k", false);
+                    if (!alreadyUserMuted) mutedBySuppression = true;
                     try { PlayerEvents.setMuted(player, true); } catch (Throwable ignored) {}
                     invokeNoArg(player, "pause");
                 }
@@ -334,13 +635,71 @@ public final class BlockAdsPatch {
         StreamProxy.preload(mediaPlayer, uri, listener);
     }
 
+    /**
+     * Direct verified callback from {@code Lska;->c0(Lvgs;Lsvt;)V} with Twitch 31.3.1's
+     * authoritative {@code Lsvt} playable metadata ({@code e() -> ContentMode}, {@code d() -> channel}).
+     */
+    public static void onSkaMetadataLoaded(Object skaWrapper, Object ivsMediaPlayer, Object svtMetadata) {
+        if (skaWrapper != null) {
+            lastEventPlayer = new WeakReference<>(skaWrapper);
+        }
+        if (ivsMediaPlayer != null) {
+            lastIvsMediaPlayer = new WeakReference<>(ivsMediaPlayer);
+        }
+        if (svtMetadata != null) {
+            try {
+                Method modeMethod = svtMetadata.getClass().getMethod("e");
+                Object contentMode = modeMethod.invoke(svtMetadata);
+                String modeStr = contentMode == null ? "" : contentMode.toString().toUpperCase(Locale.ROOT);
+                Method chanMethod = svtMetadata.getClass().getMethod("d");
+                Object chanObj = chanMethod.invoke(svtMetadata);
+                String parsedChan = (chanObj instanceof String s && !s.trim().isEmpty())
+                        ? s.trim().toLowerCase(Locale.ROOT)
+                        : null;
+                if ("VOD".equals(modeStr) || "CLIP".equals(modeStr) || "STORIES_VIDEO".equals(modeStr)) {
+                    lastStreamIsLive = false;
+                    lastLiveChannelLogin = null;
+                    lastVodChannelLogin = parsedChan != null ? parsedChan : ChannelPoints.currentChannelLogin();
+                    try { BackgroundAudioPlayer.onNativeStreamChanged(null); } catch (Throwable ignored) {}
+                    try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
+                    if (suppressionMask != 0) {
+                        runOnMain(BlockAdsPatch::enforceNativeSuppressionNow);
+                    }
+                    return;
+                }
+                if ("LIVE".equals(modeStr) || "VODCAST".equals(modeStr)) {
+                    lastStreamIsLive = true;
+                    lastVodChannelLogin = null;
+                }
+                if (parsedChan != null) {
+                    String prev = lastLiveChannelLogin;
+                    if ((prev != null && !prev.equals(parsedChan)) || BackgroundAudioPlayer.isActive()) {
+                        try { BackgroundAudioPlayer.onNativeStreamChanged(parsedChan); } catch (Throwable ignored) {}
+                    }
+                    lastLiveChannelLogin = parsedChan;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (suppressionMask != 0) {
+            runOnMain(BlockAdsPatch::enforceNativeSuppressionNow);
+        }
+    }
+
     /** Synchronizes the active live channel login when Twitch's chat/theatre switches channels. */
     public static void onActiveChannelChanged(String login) {
         if (login == null) return;
         String clean = login.trim().toLowerCase(Locale.ROOT);
-        if (!clean.isEmpty()) {
-            lastLiveChannelLogin = clean;
+        if (clean.isEmpty()) return;
+        if (BackgroundAudioPlayer.isActive()) {
+            try { BackgroundAudioPlayer.onNativeStreamChanged(clean); } catch (Throwable ignored) {}
+        }
+        if (!lastStreamIsLive && lastVodChannelLogin != null && !lastVodChannelLogin.equals(clean)) {
+            // Switched away from the VOD channel to a different channel (e.g. RN live stream).
+            lastVodChannelLogin = null;
             lastStreamIsLive = true;
+        }
+        if (lastStreamIsLive) {
+            lastLiveChannelLogin = clean;
         }
     }
 
@@ -358,9 +717,10 @@ public final class BlockAdsPatch {
     /** Returns the currently playing live channel login, or {@code null} for VODs / unknown streams. */
     public static String getCurrentLiveChannelLogin() {
         if (!lastStreamIsLive) return null;
+        String chatLogin = ChannelPoints.currentChannelLogin();
         String recorded = lastLiveChannelLogin;
         if (recorded != null && !recorded.isEmpty()) return recorded;
-        return ChannelPoints.currentChannelLogin();
+        return chatLogin;
     }
 
     private static void recordStreamUri(Uri uri, boolean fromPreload) {
@@ -372,6 +732,7 @@ public final class BlockAdsPatch {
             if (lowerPath.contains("/vod/")) {
                 lastStreamIsLive = false;
                 lastLiveChannelLogin = null;
+                lastVodChannelLogin = ChannelPoints.currentChannelLogin();
                 try { BackgroundAudioPlayer.onNativeStreamChanged(null); } catch (Throwable ignored) {}
                 if (fromPreload) {
                     try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
@@ -390,14 +751,15 @@ public final class BlockAdsPatch {
             }
             if (extracted != null && !extracted.isEmpty()) {
                 String prev = lastLiveChannelLogin;
-                lastLiveChannelLogin = extracted;
                 lastStreamIsLive = true;
-                if (prev != null && !prev.equals(extracted)) {
+                lastVodChannelLogin = null;
+                if ((prev != null && !prev.equals(extracted)) || BackgroundAudioPlayer.isActive()) {
                     try { BackgroundAudioPlayer.onNativeStreamChanged(extracted); } catch (Throwable ignored) {}
-                    if (fromPreload) {
+                    if (fromPreload && prev != null && !prev.equals(extracted)) {
                         try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
                     }
                 }
+                lastLiveChannelLogin = extracted;
             }
         } catch (Throwable ignored) {}
     }

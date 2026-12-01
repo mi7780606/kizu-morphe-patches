@@ -18,6 +18,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.util.Rational;
 import android.util.TypedValue;
@@ -40,6 +41,7 @@ import app.morphe.extension.Utils;
 import app.morphe.extension.ads.BlockAdsPatch;
 import app.morphe.extension.multistream.AdBypassOverlayPlayer;
 import app.morphe.extension.multistream.MultiStreamApi;
+import app.morphe.extension.multistream.MultiStreamManager;
 import app.morphe.extension.settings.SettingsUi;
 import app.morphe.extension.settings.TwitchUi;
 
@@ -58,6 +60,8 @@ public final class BackgroundAudioPlayer {
     private static final String OVERLAY_TAG = "kizu_bg_audio_curtain";
     private static final long POLL_FAST_MS = 300L;
     private static final long POLL_SLOW_MS = 2500L;
+    private static final int MAX_AUTO_RETRIES = 4;
+    private static final long[] RETRY_BACKOFF_MS = {1200L, 2500L, 4500L, 7000L};
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final CopyOnWriteArrayList<Runnable> STATE_LISTENERS = new CopyOnWriteArrayList<>();
@@ -80,7 +84,8 @@ public final class BackgroundAudioPlayer {
     private static Method ivsGetState;
     private static boolean audioQualityLocked;
     private static boolean hasStartedPlaying;
-    private static boolean retriedLoad;
+    private static int retryCount;
+    private static long loadStartedAtMs;
 
     // Fallback Android MediaPlayer.
     private static MediaPlayer fallbackPlayer;
@@ -111,6 +116,37 @@ public final class BackgroundAudioPlayer {
         return activeChannel;
     }
 
+    /**
+     * Bytecode guard for {@code Lcs1;->a()V}: prevents Twitch's suppressed native players from
+     * stealing AudioFocus away from {@link BackgroundAudioService} or Mode B Multi-View.
+     */
+    public static boolean shouldSuppressNativeAudioFocus() {
+        return active || BlockAdsPatch.isNativePlaybackSuppressed();
+    }
+
+    /**
+     * Bytecode guard for {@code TheatrePipController} and {@code Activity} PiP calls: suppresses
+     * Android PiP entry while Audio-Only mode or dedicated Mode B Multi-View is open.
+     */
+    public static boolean shouldSuppressSystemPip() {
+        return active || MultiStreamManager.isMultiViewActive();
+    }
+
+    public static void syncSystemPipForMultiView(Activity activity, boolean multiViewOpen) {
+        if (activity == null) return;
+        hostActivityRef = new WeakReference<>(activity);
+        if (multiViewOpen) {
+            disableAutoPipOnActivity(activity);
+        } else if (!active && hadDisabledPip) {
+            MAIN.postDelayed(() -> {
+                if (!shouldSuppressSystemPip()
+                        && "PLAYING".equals(io.github.bakwudo.uyu.extension.danmaku.DanmakuPatch.getLastPlayerStateName())) {
+                    restoreAutoPipOnActivity();
+                }
+            }, 250L);
+        }
+    }
+
     public static void addStateListener(Runnable listener) {
         if (listener != null) STATE_LISTENERS.addIfAbsent(listener);
     }
@@ -123,8 +159,8 @@ public final class BackgroundAudioPlayer {
 
     public static boolean enterPictureInPictureMode(Activity activity, PictureInPictureParams params) {
         if (activity == null) return false;
-        if (active) {
-            Log.i(TAG, "Suppressed PiP entry (Audio-Only background mode active)");
+        if (shouldSuppressSystemPip()) {
+            Log.i(TAG, "Suppressed PiP entry (Audio-Only / Multi-View active)");
             disableAutoPipOnActivity(activity);
             return false;
         }
@@ -140,8 +176,8 @@ public final class BackgroundAudioPlayer {
     @SuppressWarnings("deprecation")
     public static void enterPictureInPictureMode(Activity activity) {
         if (activity == null) return;
-        if (active) {
-            Log.i(TAG, "Suppressed legacy PiP entry (Audio-Only background mode active)");
+        if (shouldSuppressSystemPip()) {
+            Log.i(TAG, "Suppressed legacy PiP entry (Audio-Only / Multi-View active)");
             disableAutoPipOnActivity(activity);
             return;
         }
@@ -156,7 +192,8 @@ public final class BackgroundAudioPlayer {
 
     public static void setPictureInPictureParams(Activity activity, PictureInPictureParams params) {
         if (activity == null) return;
-        if (!active && params != null && Build.VERSION.SDK_INT >= 31) {
+        boolean suppress = shouldSuppressSystemPip();
+        if (!suppress && params != null && Build.VERSION.SDK_INT >= 31) {
             try {
                 if (params.isAutoEnterEnabled()) {
                     lastAutoEnterPipParams = params;
@@ -166,7 +203,7 @@ public final class BackgroundAudioPlayer {
         if (Boolean.TRUE.equals(IN_PIP_CALL.get())) return;
         IN_PIP_CALL.set(Boolean.TRUE);
         try {
-            if (active && Build.VERSION.SDK_INT >= 31) {
+            if (suppress && Build.VERSION.SDK_INT >= 31) {
                 PictureInPictureParams disabled = new PictureInPictureParams.Builder()
                         .setAutoEnterEnabled(false)
                         .build();
@@ -197,20 +234,36 @@ public final class BackgroundAudioPlayer {
 
     public static void onActivityResumed(Activity activity) {
         if (activity == null) return;
+        hostActivityRef = new WeakReference<>(activity);
         if (active) {
             disableAutoPipOnActivity(activity);
+            ensureCurtainAttached(activity, null);
+        } else if (MultiStreamManager.isMultiViewActive()) {
+            disableAutoPipOnActivity(activity);
         } else if (hadDisabledPip) {
-            hostActivityRef = new WeakReference<>(activity);
             MAIN.postDelayed(() -> {
-                if (!active && "PLAYING".equals(io.github.bakwudo.uyu.extension.danmaku.DanmakuPatch.getLastPlayerStateName())) {
+                if (!shouldSuppressSystemPip()
+                        && "PLAYING".equals(io.github.bakwudo.uyu.extension.danmaku.DanmakuPatch.getLastPlayerStateName())) {
                     restoreAutoPipOnActivity();
                 }
             }, 300L);
         }
     }
 
+    /** Re-attaches the Audio-Only curtain automatically when Twitch recreates Theatre on rotation. */
+    public static void onTheatreViewCreated(View theatreRoot) {
+        if (!active || theatreRoot == null) return;
+        MAIN.post(() -> {
+            if (!active) return;
+            Activity act = Utils.findActivity(theatreRoot.getContext());
+            if (act == null) act = hostActivityRef.get();
+            ensureCurtainAttached(act, theatreRoot);
+            BlockAdsPatch.enforceNativeSuppressionNow();
+        });
+    }
+
     private static void restoreAutoPipOnActivity() {
-        if (active || Build.VERSION.SDK_INT < 31) return;
+        if (shouldSuppressSystemPip() || Build.VERSION.SDK_INT < 31) return;
         Activity activity = hostActivityRef.get();
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             activity = Utils.getCurrentActivity();
@@ -265,23 +318,27 @@ public final class BackgroundAudioPlayer {
         final Context appCtx = baseCtx.getApplicationContext();
 
         final int gen = ++sessionGen;
+        // Close any active Multi-Stream Sub-PiP / Multi-View first so audio & UI never collide.
+        try { MultiStreamManager.closeAllForAudioOnly(); } catch (Throwable ignored) {}
+
         active = true;
         paused = false;
         ducked = false;
         activeChannel = cleanChannel;
-        retriedLoad = false;
+        retryCount = 0;
+        hasStartedPlaying = false;
         hostActivityRef = new WeakReference<>(activity);
 
-        // 1. Stop native video player completely and disable auto-PiP so leaving the app never enters PiP.
+        // 1. Suppress native video player (owner-tagged) and disable auto-PiP so leaving the app never enters PiP.
         disableAutoPipOnActivity(activity);
         try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
-        try { BlockAdsPatch.setNativePlaybackSuppressed(true); } catch (Throwable ignored) {}
+        try { BlockAdsPatch.acquireNativeSuppression(BlockAdsPatch.SUPPRESS_AUDIO_ONLY); } catch (Throwable ignored) {}
 
         // 2. Show sleek dark audio-only curtain over the stopped native video frame.
         attachCurtain(activity, anchorView, cleanChannel);
         notifyStateListeners();
 
-        // 3. Start Foreground Service (mediaPlayback) so Android 17 never freezes background audio.
+        // 3. Start Foreground Service (mediaPlayback) so Android 14-17 never freezes background audio.
         BackgroundAudioService.startOrUpdate(appCtx, cleanChannel);
 
         if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
@@ -351,44 +408,51 @@ public final class BackgroundAudioPlayer {
         }
     }
 
-    private static void invokeSkaMethod(String methodName) {
-        Object ska = nativeSkaRef.get();
-        if (ska == null) return;
-        try {
-            Method m = ska.getClass().getDeclaredMethod(methodName);
-            m.setAccessible(true);
-            m.invoke(ska);
-        } catch (Throwable ignored) {}
+    /** Called from Notification "停止" or MediaSession onStop. */
+    public static void stopFromExternalControl() {
+        boolean resumeVideo = Utils.isAppInForeground() && !MultiStreamManager.isMultiViewActive();
+        stop(resumeVideo);
     }
 
     public static void stop(boolean resumeNative) {
-        if (!active && ivsPlayer == null && fallbackPlayer == null) {
-            if (resumeNative) {
-                try { BlockAdsPatch.resumeNativePlayback(); } catch (Throwable ignored) {}
-            }
-            return;
-        }
+        // Clear state & suppression bit synchronously BEFORE posting UI/player work so in-flight
+        // channel switches (onNativeStreamChanged) never see stale suppression.
+        boolean wasActive = active || ivsPlayer != null || fallbackPlayer != null;
         sessionGen++;
         active = false;
         paused = false;
         ducked = false;
         activeChannel = null;
+        BlockAdsPatch.clearSuppressionBitImmediate(BlockAdsPatch.SUPPRESS_AUDIO_ONLY);
 
-        MAIN.post(() -> {
+        if (!wasActive) {
+            if (resumeNative) {
+                try { BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_AUDIO_ONLY, true); } catch (Throwable ignored) {}
+            }
+            return;
+        }
+
+        Runnable finishStop = () -> {
             releaseAudioPlayers();
             removeCurtain();
-            BackgroundAudioService.stopService(Utils.getContext());
+            // Synchronously release AudioFocus & foreground service BEFORE resuming native player!
+            BackgroundAudioService.stopNow(Utils.getContext());
             if (resumeNative) {
                 restorePipOnPlaying = true;
-                try { BlockAdsPatch.resumeNativePlayback(); } catch (Throwable ignored) {}
-                invokeSkaMethod("start");
+                try { BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_AUDIO_ONLY, true); } catch (Throwable ignored) {}
                 restoreAutoPipOnActivity();
-                MAIN.postDelayed(BackgroundAudioPlayer::restoreAutoPipOnActivity, 350L);
+                MAIN.postDelayed(BackgroundAudioPlayer::restoreAutoPipOnActivity, 400L);
             } else {
-                try { BlockAdsPatch.setNativePlaybackSuppressed(false); } catch (Throwable ignored) {}
+                try { BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_AUDIO_ONLY, false); } catch (Throwable ignored) {}
             }
             notifyStateListeners();
-        });
+        };
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            finishStop.run();
+        } else {
+            MAIN.post(finishStop);
+        }
     }
 
     // ---- Internal Headless Audio Engine ----
@@ -419,6 +483,7 @@ public final class BackgroundAudioPlayer {
 
         audioQualityLocked = false;
         hasStartedPlaying = false;
+        loadStartedAtMs = SystemClock.uptimeMillis();
         updateCurtainStatus("音声に接続中...");
 
         if (initHeadlessIvs(appCtx)) {
@@ -471,6 +536,10 @@ public final class BackgroundAudioPlayer {
             if ((ivsLoadUri == null && ivsLoadString == null) || ivsPlay == null) {
                 try { if (ivsRelease != null) ivsRelease.invoke(created); } catch (Throwable ignored) {}
                 return false;
+            }
+            Method rebufferToLive = findMethod(cls, "setRebufferToLive", boolean.class);
+            if (rebufferToLive != null) {
+                try { rebufferToLive.invoke(created, Boolean.TRUE); } catch (Throwable ignored) {}
             }
             ivsPlayer = created;
             return true;
@@ -527,6 +596,7 @@ public final class BackgroundAudioPlayer {
                 schedulePoll(POLL_FAST_MS);
             } else if ("PLAYING".equals(state)) {
                 hasStartedPlaying = true;
+                retryCount = 0;
                 if (!audioQualityLocked) {
                     String applied = NetworkQualityManager.applyQualityToIvsPlayer(ivsPlayer, "audio_only", 0);
                     if (applied != null) audioQualityLocked = true;
@@ -535,15 +605,25 @@ public final class BackgroundAudioPlayer {
                 updateCurtainUi();
                 schedulePoll(POLL_SLOW_MS);
             } else if ("BUFFERING".equals(state)) {
+                if (!hasStartedPlaying && SystemClock.uptimeMillis() - loadStartedAtMs > 15_000L) {
+                    Context ctx = Utils.getContext();
+                    if (ctx != null) maybeRetryStream(ctx.getApplicationContext(), sessionGen);
+                    return;
+                }
                 schedulePoll(POLL_FAST_MS);
             } else if ("ENDED".equals(state)) {
                 Context ctx = Utils.getContext();
-                if (ctx != null && !retriedLoad) {
+                if (ctx != null && retryCount < MAX_AUTO_RETRIES) {
                     maybeRetryStream(ctx.getApplicationContext(), sessionGen);
                 } else {
-                    updateCurtainStatus("配信が終了しました");
+                    updateCurtainStatus("配信が終了したか切断されました（タップで再接続）");
                 }
             } else {
+                if (!hasStartedPlaying && SystemClock.uptimeMillis() - loadStartedAtMs > 15_000L) {
+                    Context ctx = Utils.getContext();
+                    if (ctx != null) maybeRetryStream(ctx.getApplicationContext(), sessionGen);
+                    return;
+                }
                 schedulePoll(POLL_FAST_MS);
             }
         } catch (Throwable ignored) {
@@ -552,15 +632,20 @@ public final class BackgroundAudioPlayer {
     }
 
     private static void maybeRetryStream(Context appCtx, int gen) {
-        if (retriedLoad || !active || gen != sessionGen || activeChannel == null) return;
-        retriedLoad = true;
+        if (!active || gen != sessionGen || activeChannel == null) return;
+        if (retryCount >= MAX_AUTO_RETRIES) {
+            updateCurtainStatus("接続が不安定です（タップで再接続）");
+            return;
+        }
+        long delay = RETRY_BACKOFF_MS[Math.min(retryCount, RETRY_BACKOFF_MS.length - 1)];
+        retryCount++;
         String ch = activeChannel;
-        updateCurtainStatus("再接続中...");
+        updateCurtainStatus("再接続中... (" + retryCount + "/" + MAX_AUTO_RETRIES + ")");
         MAIN.postDelayed(() -> {
             if (active && gen == sessionGen) {
                 loadAudioStream(appCtx, ch, gen);
             }
-        }, 1200L);
+        }, delay);
     }
 
     private static void schedulePoll(long delayMs) {
@@ -609,37 +694,61 @@ public final class BackgroundAudioPlayer {
 
     // ---- Sleek Dark Audio-Only Curtain Over Stopped Player ----
 
+    private static void ensureCurtainAttached(Activity activity, View anchorView) {
+        if (!active || activeChannel == null) return;
+        ViewGroup host = findPlayerHost(activity, anchorView);
+        if (host == null) return;
+        View existing = curtainViewRef.get();
+        if (existing != null && existing.getParent() == host && existing.isAttachedToWindow()) {
+            updateCurtainUi();
+            return;
+        }
+        attachCurtain(activity, anchorView, activeChannel);
+        updateCurtainUi();
+    }
+
     private static void attachCurtain(Activity activity, View anchorView, String channelLogin) {
         removeCurtain();
         ViewGroup host = findPlayerHost(activity, anchorView);
         if (host == null) return;
         Context ctx = host.getContext();
 
+        // Remove any stale curtain left in this host container.
+        View stale = host.findViewWithTag(OVERLAY_TAG);
+        if (stale != null) {
+            try { host.removeView(stale); } catch (Throwable ignored) {}
+        }
+
+        // Non-clickable backdrop inserted right above playback_view_container so tapping outside
+        // the center card still toggles Twitch's native player_overlay_container controls!
         FrameLayout curtain = new FrameLayout(ctx);
         curtain.setTag(OVERLAY_TAG);
         curtain.setBackgroundColor(0xFF0E0E10);
-        curtain.setClickable(true);
+        curtain.setClickable(false);
         curtain.setFocusable(false);
-        curtain.setElevation(TwitchUi.dp(ctx, 14f));
-        curtain.setTranslationZ(TwitchUi.dp(ctx, 14f));
 
         LinearLayout content = new LinearLayout(ctx);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setGravity(Gravity.CENTER);
-        int pad = TwitchUi.dp(ctx, 16f);
-        content.setPadding(pad, pad, pad, pad);
+        int padH = TwitchUi.dp(ctx, 20f);
+        int padV = TwitchUi.dp(ctx, 14f);
+        content.setPadding(padH, padV, padH, padV);
+        content.setBackground(TwitchUi.roundedRect(
+                0xE618181B, TwitchUi.dp(ctx, 14f), Math.max(1, TwitchUi.dp(ctx, 1f)), 0x44A970FF));
+        content.setClickable(true);
+        content.setFocusable(false);
 
-        int iconSize = TwitchUi.dp(ctx, 44f);
+        int iconSize = TwitchUi.dp(ctx, 40f);
         ImageView icon = new ImageView(ctx);
         icon.setImageDrawable(new CurtainHeadphonesDrawable(iconSize, 0xFFA970FF));
         LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(iconSize, iconSize);
-        iconLp.bottomMargin = TwitchUi.dp(ctx, 8f);
+        iconLp.bottomMargin = TwitchUi.dp(ctx, 6f);
         content.addView(icon, iconLp);
 
         TextView title = new TextView(ctx);
         title.setText(channelLogin + " • 音声のみ");
         title.setTextColor(Color.WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setGravity(Gravity.CENTER);
         content.addView(title);
@@ -649,6 +758,15 @@ public final class BackgroundAudioPlayer {
         status.setTextColor(0xFFB3B3BC);
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         status.setGravity(Gravity.CENTER);
+        status.setOnClickListener(v -> {
+            if (!active || activeChannel == null) return;
+            Context c = Utils.getContext();
+            if (c != null) {
+                retryCount = 0;
+                updateCurtainStatus("再接続中...");
+                loadAudioStream(c.getApplicationContext(), activeChannel, sessionGen);
+            }
+        });
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         stLp.topMargin = TwitchUi.dp(ctx, 4f);
@@ -684,12 +802,33 @@ public final class BackgroundAudioPlayer {
         curtain.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
-        host.addView(curtain, new FrameLayout.LayoutParams(
+        int insertIndex = resolveCurtainInsertIndex(host);
+        host.addView(curtain, insertIndex, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         curtainViewRef = new WeakReference<>(curtain);
         curtainStatusRef = new WeakReference<>(status);
         curtainPauseBtnRef = new WeakReference<>(pauseBtn);
+    }
+
+    private static int resolveCurtainInsertIndex(ViewGroup host) {
+        int videoId = Utils.getResourceId(host.getContext(), "playback_view_container", "id");
+        if (videoId != 0) {
+            for (int i = 0, n = host.getChildCount(); i < n; i++) {
+                if (host.getChildAt(i).getId() == videoId) {
+                    return i + 1;
+                }
+            }
+        }
+        int overlayId = Utils.getResourceId(host.getContext(), "player_overlay_container", "id");
+        if (overlayId != 0) {
+            for (int i = 0, n = host.getChildCount(); i < n; i++) {
+                if (host.getChildAt(i).getId() == overlayId) {
+                    return i;
+                }
+            }
+        }
+        return host.getChildCount();
     }
 
     private static void updateCurtainUi() {

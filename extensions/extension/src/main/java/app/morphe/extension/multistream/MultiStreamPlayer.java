@@ -36,6 +36,7 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
     interface Listener {
         void onStateChanged(boolean loading, String errorMessage);
         void onQualityChanged(String qualityLabel);
+        default void onStreamReloadRequested() {}
     }
 
     static final class QualityOption {
@@ -88,6 +89,8 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
     private boolean adMuted;
     private float unmutedVolume = 1f;
     private boolean pausedByLifecycle;
+    private long pausedAtUptimeMs;
+    private boolean needsStartOnSurface;
     private boolean released;
     private boolean hasStartedPlaying;
     private String lastQualityLabel = "Auto";
@@ -126,11 +129,15 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
         notifyState(true, null);
 
         if (playUri == null) {
+            needsStartOnSurface = false;
             notifyState(false, "配信URLがありません");
             return;
         }
         if (surface != null) {
+            needsStartOnSurface = false;
             startPlayback(playUri);
+        } else {
+            needsStartOnSurface = true;
         }
     }
 
@@ -207,6 +214,9 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
     }
 
     void pause() {
+        if (!pausedByLifecycle) {
+            pausedAtUptimeMs = SystemClock.uptimeMillis();
+        }
         pausedByLifecycle = true;
         main.removeCallbacks(pollRunnable);
         try {
@@ -219,14 +229,32 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
     }
 
     void resume() {
+        long pauseDurationMs = pausedByLifecycle && pausedAtUptimeMs > 0L
+                ? SystemClock.uptimeMillis() - pausedAtUptimeMs
+                : 0L;
         pausedByLifecycle = false;
+        pausedAtUptimeMs = 0L;
         if (released) return;
         try {
             if (ivsPlayer != null && ivsPlay != null) {
+                Object stateObj = ivsGetState == null ? null : ivsGetState.invoke(ivsPlayer);
+                String state = stateObj == null ? "" : stateObj.toString().toUpperCase(Locale.ROOT);
+                if ("ENDED".equals(state) || "IDLE".equals(state)) {
+                    if (pauseDurationMs > 30_000L && listener != null) {
+                        listener.onStreamReloadRequested();
+                        return;
+                    }
+                    if (pendingUri != null && surface != null) {
+                        startPlayback(pendingUri);
+                        return;
+                    }
+                }
                 ivsPlay.invoke(ivsPlayer);
                 schedulePoll(POLL_FAST_MS);
             } else if (fallbackPlayer != null) {
                 fallbackPlayer.start();
+            } else if (pendingUri != null && surface != null) {
+                startPlayback(pendingUri);
             }
         } catch (Throwable ignored) {}
     }
@@ -319,6 +347,10 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
                     if (ivsRelease != null) ivsRelease.invoke(created);
                 } catch (Throwable ignored) {}
                 return false;
+            }
+            Method rebufferToLive = findMethod(cls, "setRebufferToLive", boolean.class);
+            if (rebufferToLive != null) {
+                try { rebufferToLive.invoke(created, Boolean.TRUE); } catch (Throwable ignored) {}
             }
             ivsPlayer = created;
             return true;
@@ -567,9 +599,18 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
             try { surface.release(); } catch (Throwable ignored) {}
         }
         surface = new Surface(st);
+        if (needsStartOnSurface && pendingUri != null) {
+            needsStartOnSurface = false;
+            startPlayback(pendingUri);
+            return;
+        }
         if (ivsPlayer != null && ivsSetSurface != null) {
             try {
                 ivsSetSurface.invoke(ivsPlayer, surface);
+                if (!pausedByLifecycle && ivsPlay != null) {
+                    ivsPlay.invoke(ivsPlayer);
+                    schedulePoll(POLL_FAST_MS);
+                }
             } catch (Throwable ignored) {}
         } else if (pendingUri != null) {
             startPlayback(pendingUri);

@@ -51,6 +51,7 @@ public final class DanmakuPatch {
             }
             DanmakuOverlay overlay = DanmakuOverlay.attach(root);
             if (overlay != null) currentOverlay = new WeakReference<>(overlay);
+            try { app.morphe.extension.player.BackgroundAudioPlayer.onTheatreViewCreated(root); } catch (Throwable ignored) {}
         } catch (Exception ex) {
             Utils.logError("Danmaku: failed to add the overlay", ex);
         }

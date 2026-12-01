@@ -77,6 +77,8 @@ final class MultiStreamPipOverlay {
     private int savedPrePipLeft;
     private int savedPrePipTop;
     private float savedPrePipWidthRatio;
+    private float centerXRatio = 1.0f;
+    private float centerYRatio = 0.42f;
     private boolean positionInitialized;
     private boolean lastFullWidthVisual;
 
@@ -227,6 +229,11 @@ final class MultiStreamPipOverlay {
             public void onQualityChanged(String qualityLabel) {
                 if (!dismissed) updateTitleBadge();
             }
+
+            @Override
+            public void onStreamReloadRequested() {
+                if (!dismissed) reloadStream();
+            }
         });
         player.setMuted(true);
         player.attachTextureView(textureView);
@@ -253,8 +260,12 @@ final class MultiStreamPipOverlay {
                 restorePrePipLayoutIfReady();
                 return;
             }
-            if (r - l != or - ol || b - t != ob - ot) {
-                applySizeAndClamp(true);
+            int newW = r - l;
+            int newH = b - t;
+            int oldW = or - ol;
+            int oldH = ob - ot;
+            if (newW != oldW || newH != oldH) {
+                applySizeUsingRelativeRatio(newW, newH);
             }
         };
         decor.addOnLayoutChangeListener(decorLayoutListener);
@@ -597,8 +608,48 @@ final class MultiStreamPipOverlay {
         }
         lp.leftMargin = Math.max(hMargin, Math.min(Math.max(hMargin, parentW - w - hMargin), lp.leftMargin));
         lp.topMargin = Math.max(topSafe, Math.min(Math.max(topSafe, parentH - h - bottomSafe), lp.topMargin));
+        rememberRelativeRatios(parentW, parentH, lp);
         applyCardChrome(fullWidth);
         card.setLayoutParams(lp);
+    }
+
+    private void applySizeUsingRelativeRatio(int parentW, int parentH) {
+        if (parentW <= 0 || parentH <= 0) return;
+        Context ctx = decor.getContext();
+        int minW = TwitchUi.dp(ctx, 120f);
+        int topSafe = TwitchUi.dp(ctx, 28f);
+        int bottomSafe = TwitchUi.dp(ctx, 24f);
+        int maxH = Math.max(TwitchUi.dp(ctx, 68f), parentH - topSafe - bottomSafe);
+
+        int w = Math.max(minW, Math.min(parentW, Math.round(parentW * currentWidthRatio)));
+        int h = Math.round(w * 9f / 16f);
+        if (h > maxH) {
+            h = maxH;
+            w = Math.max(minW, Math.min(parentW, Math.round(h * 16f / 9f)));
+        }
+        boolean fullWidth = w >= parentW - TwitchUi.dp(ctx, 8f);
+        int hMargin = fullWidth ? 0 : TwitchUi.dp(ctx, 6f);
+        if (fullWidth) {
+            w = parentW;
+            h = Math.min(maxH, Math.round(w * 9f / 16f));
+        }
+
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
+        lp.width = w;
+        lp.height = h;
+        int targetCx = Math.round(parentW * centerXRatio);
+        int targetCy = Math.round(parentH * centerYRatio);
+        lp.leftMargin = Math.max(hMargin, Math.min(Math.max(hMargin, parentW - w - hMargin), targetCx - w / 2));
+        lp.topMargin = Math.max(topSafe, Math.min(Math.max(topSafe, parentH - h - bottomSafe), targetCy - h / 2));
+        applyCardChrome(fullWidth);
+        card.setLayoutParams(lp);
+    }
+
+    private void rememberRelativeRatios(int parentW, int parentH, FrameLayout.LayoutParams lp) {
+        if (parentW > 0 && parentH > 0 && lp != null && lp.width > 0 && lp.height > 0) {
+            centerXRatio = Math.max(0f, Math.min(1f, (lp.leftMargin + lp.width * 0.5f) / parentW));
+            centerYRatio = Math.max(0f, Math.min(1f, (lp.topMargin + lp.height * 0.5f) / parentH));
+        }
     }
 
     private void setupDragPinchAndTap(Context ctx, View target) {
@@ -656,6 +707,7 @@ final class MultiStreamPipOverlay {
                                 Math.max(topSafe, parentH - nextH - bottomSafe),
                                 cy - nextH / 2));
                         currentWidthRatio = Math.max(0.25f, Math.min(1f, nextW / (float) Math.max(1, parentW)));
+                        rememberRelativeRatios(parentW, parentH, lp);
                         applyCardChrome(fullWidth);
                         card.setLayoutParams(lp);
                         sizeBtn.setText(labelForRatio(currentWidthRatio));
@@ -704,6 +756,7 @@ final class MultiStreamPipOverlay {
                         lp.topMargin = Math.max(topSafe, Math.min(
                                 Math.max(topSafe, parentH - lp.height - bottomSafe),
                                 Math.round(startMargin[1] + dy)));
+                        rememberRelativeRatios(parentW, parentH, lp);
                         card.setLayoutParams(lp);
                     }
                     return true;

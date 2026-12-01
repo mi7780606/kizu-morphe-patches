@@ -22,6 +22,8 @@ import java.util.Locale;
 
 import app.morphe.extension.KizuRuntime;
 import app.morphe.extension.Utils;
+import app.morphe.extension.ads.BlockAdsPatch;
+import app.morphe.extension.player.BackgroundAudioPlayer;
 import app.morphe.extension.settings.Settings;
 import app.morphe.extension.settings.TwitchUi;
 
@@ -54,7 +56,11 @@ public final class AdBypassOverlayPlayer {
                              Object nativePlayer, String rawChannelLogin) {
         if (playerContainer == null || rawChannelLogin == null) return;
         if (!Settings.BLOCK_ADS.get() || !Settings.ADS_BYPASS_OVERLAY_PLAYER.get()) return;
-        if (MultiStreamManager.isMultiModeActive()) return;
+        if (MultiStreamManager.isMultiModeActive()
+                || BackgroundAudioPlayer.isActive()
+                || BlockAdsPatch.isNativePlaybackSuppressed()) {
+            return;
+        }
 
         String login = rawChannelLogin.trim().toLowerCase(Locale.ROOT);
         if (login.isEmpty()) return;

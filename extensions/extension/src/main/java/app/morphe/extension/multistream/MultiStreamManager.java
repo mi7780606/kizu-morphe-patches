@@ -4,24 +4,22 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Typeface;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 import app.morphe.extension.Utils;
 import app.morphe.extension.ads.BlockAdsPatch;
 import app.morphe.extension.channelpoints.ChannelPoints;
+import app.morphe.extension.player.BackgroundAudioPlayer;
 import app.morphe.extension.settings.SettingsUi;
 import app.morphe.extension.settings.TwitchUi;
 
@@ -42,6 +40,39 @@ public final class MultiStreamManager {
     public static boolean isMultiModeActive() {
         return (activePip != null && activePip.isShowing())
                 || (activeDialog != null && activeDialog.isShowing());
+    }
+
+    /** Returns true while dedicated Mode B Multi-View Dialog is open. */
+    public static boolean isMultiViewActive() {
+        return activeDialog != null && activeDialog.isShowing();
+    }
+
+    /**
+     * Cleanly closes any active Sub-PiP or Multi-View before Audio-Only mode takes over,
+     * without triggering native video resume.
+     */
+    public static void closeAllForAudioOnly() {
+        closePip();
+        MultiStreamDialog dlg = activeDialog;
+        activeDialog = null;
+        if (dlg != null) {
+            try { dlg.dismiss(); } catch (Throwable ignored) {}
+        }
+        BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_MULTI_VIEW, false);
+    }
+
+    static String resolveCurrentMainChannel() {
+        if (BackgroundAudioPlayer.isActive()) {
+            String bg = BackgroundAudioPlayer.getActiveChannel();
+            if (bg != null && !bg.trim().isEmpty()) return bg.trim().toLowerCase(Locale.ROOT);
+        }
+        String live = BlockAdsPatch.getCurrentLiveChannelLogin();
+        if (live != null && !live.trim().isEmpty()) return live.trim().toLowerCase(Locale.ROOT);
+        String chat = ChannelPoints.currentChannelLogin();
+        if (chat != null && !chat.trim().isEmpty() && !BlockAdsPatch.isCurrentStreamVod()) {
+            return chat.trim().toLowerCase(Locale.ROOT);
+        }
+        return null;
     }
 
     /** Opens the hybrid mode launcher sheet from the player top-right multi-view button. */
@@ -72,11 +103,14 @@ public final class MultiStreamManager {
             root.addView(header);
 
             boolean pipShowing = activePip != null && activePip.isShowing();
-            String currentMain = ChannelPoints.currentChannelLogin();
+            boolean audioOnlyActive = BackgroundAudioPlayer.isActive();
+            String currentMain = resolveCurrentMainChannel();
 
             TextView pipBtn = TwitchUi.createPrimaryButton(
                     activity,
-                    pipShowing ? "サブ小窓の配信を変更（PiP）" : "サブ小窓を追加（PiP・弾幕付き）");
+                    pipShowing
+                            ? "サブ小窓の配信を変更（PiP）"
+                            : (audioOnlyActive ? "映像に戻してサブ小窓を追加（PiP）" : "サブ小窓を追加（PiP・弾幕付き）"));
             pipBtn.setOnClickListener(v -> {
                 dlg.dismiss();
                 Set<String> active = new HashSet<>();
@@ -135,7 +169,7 @@ public final class MultiStreamManager {
 
     private static void openMultiViewFromCurrent(Activity activity) {
         List<String> initial = new ArrayList<>(2);
-        String mainLogin = ChannelPoints.currentChannelLogin();
+        String mainLogin = resolveCurrentMainChannel();
         if (mainLogin != null && !mainLogin.isEmpty()) {
             initial.add(mainLogin);
         }
@@ -153,9 +187,16 @@ public final class MultiStreamManager {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
         try {
             AdBypassOverlayPlayer.stopAll();
-            if (activeDialog != null && activeDialog.isShowing()) {
-                activeDialog.dismiss();
+            // If Audio-Only mode was active, exit it and resume the main video stream underneath Sub-PiP.
+            if (BackgroundAudioPlayer.isActive()) {
+                BackgroundAudioPlayer.stop(true);
+            }
+            if (activeDialog != null) {
+                MultiStreamDialog old = activeDialog;
                 activeDialog = null;
+                old.dismiss();
+                BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_MULTI_VIEW, true);
+                BackgroundAudioPlayer.syncSystemPipForMultiView(activity, false);
             }
             if (activePip != null && activePip.isShowing()) {
                 activePip.switchChannel(login, displayName);
@@ -179,91 +220,68 @@ public final class MultiStreamManager {
     static void expandPipToMultiView(Activity activity, String pipLogin, String pipDisplayName) {
         if (activity == null) return;
         List<String> initial = new ArrayList<>(2);
-        String mainLogin = ChannelPoints.currentChannelLogin();
+        String mainLogin = resolveCurrentMainChannel();
         if (mainLogin != null && !mainLogin.isEmpty()) initial.add(mainLogin);
-        if (pipLogin != null && !pipLogin.isEmpty() && !initial.contains(pipLogin)) initial.add(pipLogin);
+        if (pipLogin != null && !pipLogin.isEmpty()) {
+            String cleanPip = pipLogin.trim().toLowerCase(Locale.ROOT);
+            if (!cleanPip.isEmpty() && !initial.contains(cleanPip)) initial.add(cleanPip);
+        }
         closePip();
         openMultiView(activity, initial);
     }
 
-    static void collapseMultiViewToPip(Activity activity, String login, String displayName) {
-        if (activity == null || login == null || login.isEmpty()) return;
+    static void collapseMultiViewToPip(Activity activity, MultiStreamDialog sourceDialog,
+                                       String login, String displayName) {
+        if (activity == null || login == null || login.isEmpty()) {
+            if (sourceDialog != null) sourceDialog.dismiss();
+            return;
+        }
+        if (activeDialog == sourceDialog) {
+            activeDialog = null;
+        }
+        if (sourceDialog != null) {
+            try { sourceDialog.dismiss(); } catch (Throwable ignored) {}
+        }
+        BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_MULTI_VIEW, true);
+        BackgroundAudioPlayer.syncSystemPipForMultiView(activity, false);
         startPip(activity, login, displayName);
     }
 
     static void onMultiViewClosed(MultiStreamDialog dialog) {
         if (activeDialog == dialog) {
             activeDialog = null;
-            BlockAdsPatch.setNativePlaybackSuppressed(false);
+            Activity act = dialog != null ? dialog.getActivity() : Utils.getCurrentActivity();
+            BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_MULTI_VIEW, true);
+            BackgroundAudioPlayer.syncSystemPipForMultiView(act, false);
         }
     }
 
     private static void openMultiView(Activity activity, List<String> initialLogins) {
         try {
             AdBypassOverlayPlayer.stopAll();
-            if (activeDialog != null) {
-                activeDialog.dismiss();
-                activeDialog = null;
+            // Acquire SUPPRESS_MULTI_VIEW first so stopping Audio-Only (if active) never flashes native playback.
+            BlockAdsPatch.acquireNativeSuppression(BlockAdsPatch.SUPPRESS_MULTI_VIEW);
+            BackgroundAudioPlayer.syncSystemPipForMultiView(activity, true);
+
+            if (BackgroundAudioPlayer.isActive()) {
+                BackgroundAudioPlayer.stop(false);
             }
-            stopAndCloseNativePlayer(activity);
+            closePip();
+
+            if (activeDialog != null) {
+                MultiStreamDialog old = activeDialog;
+                activeDialog = null;
+                old.dismiss();
+            }
+
             MultiStreamDialog dlg = new MultiStreamDialog(activity, initialLogins);
             activeDialog = dlg;
             dlg.show(true);
         } catch (Throwable t) {
             Log.e(TAG, "openMultiView failed", t);
+            BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_MULTI_VIEW, true);
+            BackgroundAudioPlayer.syncSystemPipForMultiView(activity, false);
         }
-    }
-
-    /**
-     * Immediately mutes/pauses Twitch's underlying native player and closes its theatre/mini-player
-     * UI so background audio and video decoding do not overlap Mode B Multi-View.
-     */
-    private static void stopAndCloseNativePlayer(Activity activity) {
-        BlockAdsPatch.setNativePlaybackSuppressed(true);
-        if (activity == null || activity.getWindow() == null) return;
-        try {
-            View decor = activity.getWindow().getDecorView();
-            if (decor == null) return;
-            if (tryClickCloseButton(decor)) return;
-
-            int playerDelegateId = Utils.getResourceId(activity, "player_view_delegate", "id");
-            View playerView = playerDelegateId != 0 ? decor.findViewById(playerDelegateId) : null;
-            if (playerView == null || !playerView.isShown()) return;
-
-            int backId = Utils.getResourceId(activity, "back_button", "id");
-            View backBtn = backId != 0 ? decor.findViewById(backId) : null;
-            if (backBtn != null && backBtn.isClickable()) {
-                backBtn.performClick();
-                final WeakReference<Activity> ref = new WeakReference<>(activity);
-                Handler h = new Handler(Looper.getMainLooper());
-                h.postDelayed(() -> {
-                    Activity cur = ref.get();
-                    if (cur == null || cur.isFinishing() || cur.isDestroyed()) return;
-                    View d = cur.getWindow() == null ? null : cur.getWindow().getDecorView();
-                    if (d != null) tryClickCloseButton(d);
-                    BlockAdsPatch.setNativePlaybackSuppressed(true);
-                }, 220L);
-            }
-        } catch (Throwable ignored) {}
-    }
-
-    private static boolean tryClickCloseButton(View root) {
-        String[] closeIds = {
-                "mini_player_close_button",
-                "close_mini_player_button",
-                "player_close_button",
-                "close_button",
-        };
-        for (String name : closeIds) {
-            int id = Utils.getResourceId(root.getContext(), name, "id");
-            if (id == 0) continue;
-            View v = root.findViewById(id);
-            if (v != null && v.isShown() && v.isClickable()) {
-                v.performClick();
-                return true;
-            }
-        }
-        return false;
     }
 
     public static void onActivityPaused(Activity activity) {
@@ -281,8 +299,10 @@ public final class MultiStreamManager {
     public static void onActivityDestroyed(Activity activity) {
         AdBypassOverlayPlayer.onActivityDestroyed(activity);
         if (activeDialog != null && activeDialog.belongsTo(activity)) {
-            activeDialog.dismiss();
+            MultiStreamDialog dlg = activeDialog;
             activeDialog = null;
+            dlg.dismiss();
+            BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_MULTI_VIEW, false);
         }
         if (activePip != null && activePip.belongsTo(activity)) {
             closePip();

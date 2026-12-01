@@ -26,6 +26,7 @@ import org.w3c.dom.Element
 private const val OPTIONS_SUPPORT = "$EXTENSION_PACKAGE/appearance/PlayerOptionsMenuSupport;"
 private const val BG_AUDIO_PLAYER = "$EXTENSION_PACKAGE/player/BackgroundAudioPlayer;"
 private const val NET_QUALITY_MGR = "$EXTENSION_PACKAGE/player/NetworkQualityManager;"
+private const val BLOCK_ADS_PATCH = "$EXTENSION_PACKAGE/ads/BlockAdsPatch;"
 private const val BG_AUDIO_SERVICE_CLASS = "app.morphe.extension.player.BackgroundAudioService"
 
 // Verified Twitch Android 31.3.1 (3103016) base.apk resource ID for @string/options_title.
@@ -94,6 +95,7 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
         hookClassicStreamSettingsAttach()
         hookComposeStreamSettingsSheet()
         hookSkaNativePlayerLifecycle()
+        hookNativeAudioFocusAndPortalPlayers()
         hookTheatrePipController()
         hookPictureInPictureCalls()
     }
@@ -102,12 +104,12 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
 /**
  * Event-driven Twitch 31.3.1 native IVS wrapper (`Lska;`) & `Player.Listener`
  * (`Ltv/twitch/android/shared/player/core/a;`) hooks for instant auto-quality and deterministic
- * Audio-Only / PiP state synchronization (replaces 9s polling loops).
+ * Audio-Only / PiP / playable metadata synchronization.
  */
 private fun BytecodePatchContext.hookSkaNativePlayerLifecycle() {
     val skaClass = mutableClassDefBy("Lska;")
 
-    // 1. Lska;->c0(Lvgs;Lsvt;)V (regs=10, ins=3, outs=3 -> v0 free at entry, p0=v7)
+    // 1. Lska;->c0(Lvgs;Lsvt;)V (regs=10, ins=3, outs=3 -> v0 free at entry, p0=v7, p2=v9)
     skaClass.methods.singleOrNull {
         it.name == "c0" &&
             it.parameterTypes.size == 2 &&
@@ -118,7 +120,7 @@ private fun BytecodePatchContext.hookSkaNativePlayerLifecycle() {
         0,
         """
         iget-object v0, p0, Lska;->t:Lcom/amazonaws/ivs/player/MediaPlayer;
-        invoke-static { p0, v0 }, $NET_QUALITY_MGR->onSkaStreamLoad(Ljava/lang/Object;Ljava/lang/Object;)V
+        invoke-static { p0, v0, p2 }, $NET_QUALITY_MGR->onSkaStreamLoad(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)V
         """.trimIndent(),
     )
 
@@ -159,8 +161,65 @@ private fun BytecodePatchContext.hookSkaNativePlayerLifecycle() {
 }
 
 /**
+ * Coordinates Twitch 31.3.1's shared AudioFocus requester (`Lcs1;->a()V`) and Vertical/Portal
+ * native IVS manager (`Lqzq;` / `Lnzq;`) with Audio-Only and Multi-View suppression:
+ * 1. Prevents suppressed native players from stealing AudioFocus from `BackgroundAudioService`
+ *    or Mode B Multi-View via `Lcs1;->a()V`.
+ * 2. Registers `Lqzq;` (`Lyqt` -> `Lxqt.b:MediaPlayer`) so Vertical/Portal feed streams are
+ *    cleanly paused/muted during Audio-Only & Multi-View and resumed afterward.
+ */
+private fun BytecodePatchContext.hookNativeAudioFocusAndPortalPlayers() {
+    // 1. Lcs1;->a()V (verified regs=3, ins=1, outs=3 -> v0 free at entry, p0=v2)
+    classDefByOrNull("Lcs1;")?.let { cs1Def ->
+        mutableClassDefBy(cs1Def.type).methods.singleOrNull {
+            it.name == "a" && it.parameterTypes.isEmpty() && it.returnType == "V"
+        }?.addInstructionsWithLabels(
+            0,
+            """
+            invoke-static {}, $BG_AUDIO_PLAYER->shouldSuppressNativeAudioFocus()Z
+            move-result v0
+            if-eqz v0, :kizu_allow_native_focus
+            return-void
+            :kizu_allow_native_focus
+            nop
+            """.trimIndent(),
+        )
+    }
+
+    // 2. Lqzq;-><init>(Lyqt;Lsyq;Lcj8;Lcs1;)V (verified regs=5, ins=5 -> p0=v0 at return-void)
+    classDefByOrNull("Lqzq;")?.let { qzqDef ->
+        val ctor = mutableClassDefBy(qzqDef.type).methods.singleOrNull {
+            it.name == "<init>" && it.parameterTypes.size == 4 && it.returnType == "V"
+        }
+        if (ctor != null) {
+            val retIdx = ctor.instructions.indexOfLast { it.opcode == Opcode.RETURN_VOID }
+            if (retIdx >= 0) {
+                ctor.addInstructionsAtControlFlowLabel(
+                    retIdx,
+                    "invoke-static { p0 }, $BLOCK_ADS_PATCH->registerPortalPlayerManager(Ljava/lang/Object;)V",
+                )
+            }
+        }
+    }
+
+    // 3. Lnzq;->onStateChanged(Player$State)V (verified regs=6, ins=2 -> p0=v4, p1=v5)
+    classDefByOrNull("Lnzq;")?.let { nzqDef ->
+        mutableClassDefBy(nzqDef.type).methods.singleOrNull {
+            it.name == "onStateChanged" &&
+                it.parameterTypes.size == 1 &&
+                it.parameterTypes[0].toString() == "Lcom/amazonaws/ivs/player/Player\$State;" &&
+                it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static { p0, p1 }, $BLOCK_ADS_PATCH->onPortalPlayerStateChanged(Ljava/lang/Object;Ljava/lang/Object;)V",
+        )
+    }
+}
+
+/**
  * Direct guard on Twitch 31.3.1's `TheatrePipController` (`tryEnterPip`, `enterNow`,
- * `enterOnUserLeave`) so RN/Vertical Theatre PiP is suppressed at source while Audio-Only is active.
+ * `enterOnUserLeave`) so RN/Vertical Theatre PiP is suppressed at source while Audio-Only
+ * or dedicated Mode B Multi-View is active.
  */
 private fun BytecodePatchContext.hookTheatrePipController() {
     val pipClass = classDefByOrNull(
@@ -172,7 +231,7 @@ private fun BytecodePatchContext.hookTheatrePipController() {
         method.addInstructionsWithLabels(
             0,
             """
-            invoke-static {}, $BG_AUDIO_PLAYER->isActive()Z
+            invoke-static {}, $BG_AUDIO_PLAYER->shouldSuppressSystemPip()Z
             move-result v0
             if-eqz v0, :kizu_pip_allow
             const/4 v0, 0x0

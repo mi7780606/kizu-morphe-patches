@@ -326,9 +326,10 @@ public final class NetworkQualityManager {
 
     /**
      * Direct verified hook from {@code Lska;->c0(Lvgs;Lsvt;)V} whenever Twitch's IVS wrapper loads
-     * a new stream/VOD/clip. Immediately binds both handles with zero reflection field scanning.
+     * a new stream/VOD/clip. Immediately binds both handles and forwards authoritative {@code Lsvt}
+     * playable metadata ({@code ContentMode} + channel login) to {@link app.morphe.extension.ads.BlockAdsPatch}.
      */
-    public static void onSkaStreamLoad(Object skaWrapper, Object ivsMediaPlayer) {
+    public static void onSkaStreamLoad(Object skaWrapper, Object ivsMediaPlayer, Object svtMetadata) {
         ensureInitialized();
         if (skaWrapper != null) {
             lastNativeWrapper = new WeakReference<>(skaWrapper);
@@ -337,12 +338,18 @@ public final class NetworkQualityManager {
         if (ivsMediaPlayer != null) {
             lastNativeIvsPlayer = new WeakReference<>(ivsMediaPlayer);
         }
+        try { app.morphe.extension.ads.BlockAdsPatch.onSkaMetadataLoaded(skaWrapper, ivsMediaPlayer, svtMetadata); } catch (Throwable ignored) {}
         streamLoadSeq++;
         lastStreamUriAtMs = SystemClock.uptimeMillis();
         streamQualityPending = true;
         manualAudioOnly = false;
         updateCachedAudioOnly(false);
         activePollGeneration++;
+    }
+
+    /** Backwards-compatible overload. */
+    public static void onSkaStreamLoad(Object skaWrapper, Object ivsMediaPlayer) {
+        onSkaStreamLoad(skaWrapper, ivsMediaPlayer, null);
     }
 
     /**
@@ -358,6 +365,10 @@ public final class NetworkQualityManager {
         if (ivsMediaPlayer != null) {
             lastNativeIvsPlayer = new WeakReference<>(ivsMediaPlayer);
         }
+        if (app.morphe.extension.ads.BlockAdsPatch.isNativePlaybackSuppressed()) {
+            MAIN.post(app.morphe.extension.ads.BlockAdsPatch::enforceNativeSuppressionNow);
+            return;
+        }
         if (!isEnabled() || manualAudioOnly || !streamQualityPending) return;
         applyEventDrivenQuality(skaWrapper, ivsMediaPlayer, "READY");
     }
@@ -372,6 +383,10 @@ public final class NetworkQualityManager {
         }
         String stateName = mntState == null ? "" : mntState.toString();
         if ("PLAYING".equals(stateName)) {
+            if (app.morphe.extension.ads.BlockAdsPatch.isNativePlaybackSuppressed()) {
+                app.morphe.extension.ads.BlockAdsPatch.enforceNativeSuppressionNow();
+                return;
+            }
             try { BackgroundAudioPlayer.onNativeSkaPlaying(); } catch (Throwable ignored) {}
             ensureInitialized();
             if (isEnabled() && !manualAudioOnly && streamQualityPending) {

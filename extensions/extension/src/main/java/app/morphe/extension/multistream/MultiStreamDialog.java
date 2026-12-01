@@ -282,6 +282,10 @@ final class MultiStreamDialog {
         return activity != null && activityRef.get() == activity;
     }
 
+    Activity getActivity() {
+        return activityRef.get();
+    }
+
     void pause() {
         if (dismissed) return;
         for (StreamSlot slot : slots) {
@@ -633,14 +637,28 @@ final class MultiStreamDialog {
             dismiss();
             return;
         }
-        int pipIdx = slots.size() >= 2
-                ? (focusedIndex > 0 ? focusedIndex : 1)
-                : 0;
+        String nativeMain = MultiStreamManager.resolveCurrentMainChannel();
+        int pipIdx = 0;
+        if (slots.size() >= 2) {
+            // Prefer the focused slot if it differs from the underlying Theatre stream;
+            // otherwise pick the first slot that differs from the underlying Theatre stream.
+            if (focusedIndex >= 0 && focusedIndex < slots.size()
+                    && (nativeMain == null || !slots.get(focusedIndex).login.equalsIgnoreCase(nativeMain))) {
+                pipIdx = focusedIndex;
+            } else {
+                pipIdx = 1;
+                for (int i = 0; i < slots.size(); i++) {
+                    if (nativeMain == null || !slots.get(i).login.equalsIgnoreCase(nativeMain)) {
+                        pipIdx = i;
+                        break;
+                    }
+                }
+            }
+        }
         StreamSlot chosen = slots.get(pipIdx);
         String login = chosen.login;
         String name = chosen.displayName;
-        dismiss();
-        MultiStreamManager.collapseMultiViewToPip(act, login, name);
+        MultiStreamManager.collapseMultiViewToPip(act, this, login, name);
     }
 
     private void sendComment() {
@@ -1148,6 +1166,13 @@ final class MultiStreamDialog {
                 @Override
                 public void onQualityChanged(String qualityLabel) {
                     if (!dismissed) updateBadge();
+                }
+
+                @Override
+                public void onStreamReloadRequested() {
+                    if (!dismissed && slots.contains(StreamSlot.this)) {
+                        loadStream(targetAutoHeightForSlot(slots.indexOf(StreamSlot.this)));
+                    }
                 }
             });
             player.attachTextureView(textureView);

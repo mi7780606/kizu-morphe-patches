@@ -36,6 +36,8 @@ public final class BackgroundAudioService extends Service {
     static final String ACTION_REFRESH = "app.morphe.extension.player.BG_AUDIO_REFRESH";
     static final String EXTRA_CHANNEL = "channel";
 
+    private static volatile BackgroundAudioService activeInstance;
+
     private MediaSession mediaSession;
     private AudioManager audioManager;
     private AudioFocusRequest focusRequest;
@@ -43,15 +45,20 @@ public final class BackgroundAudioService extends Service {
     private boolean foregroundStarted;
 
     private final AudioManager.OnAudioFocusChangeListener focusListener = focusChange -> {
+        if (!BackgroundAudioPlayer.isActive()) return;
         switch (focusChange) {
             case AudioManager.AUDIOFOCUS_LOSS:
+                // Pause cleanly when another media app starts playing so the Audio-Only curtain
+                // and notification remain intact instead of abruptly destroying the session.
                 pausedByFocusLoss = false;
-                BackgroundAudioPlayer.stop(false);
+                BackgroundAudioPlayer.setPaused(true);
+                updateMediaSessionAndNotification();
                 break;
             case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
                 if (!BackgroundAudioPlayer.isPaused()) {
                     pausedByFocusLoss = true;
                     BackgroundAudioPlayer.setPaused(true);
+                    updateMediaSessionAndNotification();
                 }
                 break;
             case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
@@ -62,6 +69,7 @@ public final class BackgroundAudioService extends Service {
                 if (pausedByFocusLoss) {
                     pausedByFocusLoss = false;
                     BackgroundAudioPlayer.setPaused(false);
+                    updateMediaSessionAndNotification();
                 }
                 break;
             default:
@@ -99,6 +107,21 @@ public final class BackgroundAudioService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    /**
+     * Synchronously abandons AudioFocus, releases MediaSession, and stops foreground notification
+     * BEFORE Twitch's native player resumes, preventing async {@code onDestroy()} focus races.
+     */
+    static void stopNow(Context context) {
+        BackgroundAudioService inst = activeInstance;
+        activeInstance = null;
+        if (inst != null) {
+            try { inst.abandonAudioFocus(); } catch (Throwable ignored) {}
+            try { inst.releaseMediaSession(); } catch (Throwable ignored) {}
+            try { inst.stopSelfCleanly(); } catch (Throwable ignored) {}
+        }
+        stopService(context);
+    }
+
     static void stopService(Context context) {
         if (context == null) return;
         try {
@@ -110,6 +133,7 @@ public final class BackgroundAudioService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         ensureNotificationChannel();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         initMediaSession();
@@ -117,9 +141,10 @@ public final class BackgroundAudioService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        activeInstance = this;
         String action = intent == null ? ACTION_START : intent.getAction();
         if (ACTION_STOP.equals(action)) {
-            BackgroundAudioPlayer.stop(false);
+            BackgroundAudioPlayer.stopFromExternalControl();
             stopSelfCleanly();
             return START_NOT_STICKY;
         }
@@ -133,6 +158,7 @@ public final class BackgroundAudioService extends Service {
             return START_NOT_STICKY;
         }
         if (!BackgroundAudioPlayer.isActive()) {
+            abandonAudioFocus();
             stopSelfCleanly();
             return START_NOT_STICKY;
         }
@@ -151,6 +177,9 @@ public final class BackgroundAudioService extends Service {
 
     @Override
     public void onDestroy() {
+        if (activeInstance == this) {
+            activeInstance = null;
+        }
         abandonAudioFocus();
         releaseMediaSession();
         foregroundStarted = false;
@@ -192,7 +221,7 @@ public final class BackgroundAudioService extends Service {
 
                 @Override
                 public void onStop() {
-                    BackgroundAudioPlayer.stop(false);
+                    BackgroundAudioPlayer.stopFromExternalControl();
                     stopSelfCleanly();
                 }
             });
