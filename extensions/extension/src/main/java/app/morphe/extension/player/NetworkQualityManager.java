@@ -37,10 +37,8 @@ import app.morphe.extension.settings.TwitchUi;
 public final class NetworkQualityManager {
     private static final String TAG = "KizuNetQuality";
     private static final String IVS_PKG = "com.amazonaws.ivs.player.";
-
-    private static final long NATIVE_POLL_INTERVAL_MS = 200L;
-    private static final int NATIVE_MAX_POLL_ATTEMPTS = 8;
-    private static final long STALE_QUALITY_GUARD_MS = 260L;
+    private static final long NETWORK_DEBOUNCE_MS = 400L;
+    private static final long MANUAL_RELOAD_WINDOW_MS = 2500L;
 
     public static final String[] PRESET_VALUES = {
             "auto",
@@ -78,23 +76,22 @@ public final class NetworkQualityManager {
     private static final CopyOnWriteArrayList<Runnable> AUDIO_ONLY_LISTENERS = new CopyOnWriteArrayList<>();
     private static final ConcurrentHashMap<Class<?>, Field> IVS_FIELD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Method> WRAPPER_QUALITY_METHOD_CACHE = new ConcurrentHashMap<>();
+    private static final ThreadLocal<Boolean> INTERNAL_QUALITY_APPLY = new ThreadLocal<>();
 
     private static volatile boolean initialized;
     private static volatile NetworkType lastDispatchedNetwork;
+    private static volatile WeakReference<Object> lastNativeController = new WeakReference<>(null);
     private static volatile WeakReference<Object> lastNativeWrapper = new WeakReference<>(null);
     private static volatile WeakReference<Object> lastNativeIvsPlayer = new WeakReference<>(null);
-    private static volatile int streamLoadSeq = 1;
-    private static volatile int lastAppliedStreamSeq = 0;
-    private static volatile int activePollGeneration = 0;
-    private static volatile long lastStreamUriAtMs = 0L;
-    private static volatile boolean streamQualityPending = false;
+    private static volatile String lastLoadedStreamKey;
+    private static volatile boolean pendingStreamStartApply;
+    private static volatile boolean manualOverrideActive;
+    private static volatile long lastManualSelectAtMs;
     private static volatile boolean manualAudioOnly;
     private static volatile boolean cachedAudioOnlyActive;
     private static volatile String savedQualityBeforeAudioOnly;
 
-    private static final Runnable CHECK_NET_250 = () -> evaluateAndDispatchNetworkChange(true);
-    private static final Runnable CHECK_NET_900 = () -> evaluateAndDispatchNetworkChange(true);
-    private static final Runnable CHECK_NET_1800 = () -> evaluateAndDispatchNetworkChange(true);
+    private static final Runnable CHECK_NET_DEBOUNCED = () -> evaluateAndDispatchNetworkChange(true);
 
     private NetworkQualityManager() {}
 
@@ -318,16 +315,44 @@ public final class NetworkQualityManager {
         ensureInitialized();
         if (!isEnabled()) return;
         MAIN.post(() -> {
+            manualOverrideActive = false;
             NetworkType type = currentNetworkType();
             lastDispatchedNetwork = type;
             applyToAllActivePlayers(type, presetFor(type), false);
         });
     }
 
+    /** Registers Twitch's native player controller ({@code Lsl2;}) so its quality label ({@code Lsl2.v}) stays synced. */
+    public static void registerNativeController(Object lsl2Controller) {
+        if (lsl2Controller != null) {
+            lastNativeController = new WeakReference<>(lsl2Controller);
+        }
+    }
+
     /**
-     * Direct verified hook from {@code Lska;->c0(Lvgs;Lsvt;)V} whenever Twitch's IVS wrapper loads
-     * a new stream/VOD/clip. Immediately binds both handles and forwards authoritative {@code Lsvt}
-     * playable metadata ({@code ContentMode} + channel login) to {@link app.morphe.extension.ads.BlockAdsPatch}.
+     * Hooked from Twitch 31.3.1's manual quality pickers ({@code Liuz;->R}, {@code Lp090;->X0},
+     * {@code Lmq70;->j2}). Preserves the user's manual selection until the next stream load or
+     * Mobile <-> Wi-Fi network switch.
+     */
+    public static void onUserManualQualitySelected(String qualityName) {
+        if (Boolean.TRUE.equals(INTERNAL_QUALITY_APPLY.get())) return;
+        manualOverrideActive = true;
+        pendingStreamStartApply = false;
+        lastManualSelectAtMs = SystemClock.uptimeMillis();
+        if (qualityName != null) {
+            String lower = qualityName.trim().toLowerCase(Locale.ROOT);
+            boolean isAudio = lower.contains("audio");
+            manualAudioOnly = isAudio;
+            updateCachedAudioOnly(isAudio);
+            syncTwitchQualityLabel(qualityName);
+        }
+        Log.i(TAG, "User manually selected quality=" + qualityName + "; preserving until next stream or network switch");
+    }
+
+    /**
+     * Trigger 1 (pre-playback): direct verified hook from {@code Lska;->c0(Lvgs;Lsvt;)V}.
+     * Arms a single auto-quality apply before playback starts for genuinely new streams, while
+     * preserving manual quality selections when Twitch reloads the same stream for a manual switch.
      */
     public static void onSkaStreamLoad(Object skaWrapper, Object ivsMediaPlayer, Object svtMetadata) {
         ensureInitialized();
@@ -339,12 +364,23 @@ public final class NetworkQualityManager {
             lastNativeIvsPlayer = new WeakReference<>(ivsMediaPlayer);
         }
         try { app.morphe.extension.ads.BlockAdsPatch.onSkaMetadataLoaded(skaWrapper, ivsMediaPlayer, svtMetadata); } catch (Throwable ignored) {}
-        streamLoadSeq++;
-        lastStreamUriAtMs = SystemClock.uptimeMillis();
-        streamQualityPending = true;
+
+        String streamKey = buildStreamKey(svtMetadata);
+        boolean sameStream = streamKey != null && streamKey.equals(lastLoadedStreamKey);
+        boolean isManualReload = manualOverrideActive
+                && (sameStream || (SystemClock.uptimeMillis() - lastManualSelectAtMs) < MANUAL_RELOAD_WINDOW_MS);
+        if (isManualReload) {
+            // Preserve the user's manual quality selection across Twitch's same-stream reload.
+            pendingStreamStartApply = false;
+            return;
+        }
+
+        lastLoadedStreamKey = streamKey;
+        manualOverrideActive = false;
         manualAudioOnly = false;
         updateCachedAudioOnly(false);
-        activePollGeneration++;
+        pendingStreamStartApply = true;
+        lastDispatchedNetwork = currentNetworkType();
     }
 
     /** Backwards-compatible overload. */
@@ -353,7 +389,7 @@ public final class NetworkQualityManager {
     }
 
     /**
-     * Direct verified hook from {@code Ltv/twitch/android/shared/player/core/a;->onStateChanged}
+     * Trigger 1 execution: direct verified hook from {@code Ltv/twitch/android/shared/player/core/a;->onStateChanged}
      * on IVS {@code READY} right after Twitch parses qualities and right before {@code Player.play()}.
      */
     public static void onSkaReady(Object skaWrapper, Object ivsMediaPlayer) {
@@ -369,12 +405,12 @@ public final class NetworkQualityManager {
             MAIN.post(app.morphe.extension.ads.BlockAdsPatch::enforceNativeSuppressionNow);
             return;
         }
-        if (!isEnabled() || manualAudioOnly || !streamQualityPending) return;
+        if (!isEnabled() || manualOverrideActive || manualAudioOnly || !pendingStreamStartApply) return;
         applyEventDrivenQuality(skaWrapper, ivsMediaPlayer, "READY");
     }
 
     /**
-     * Direct verified hook from {@code Lska;->p(Lmnt;)V} on every wrapper state transition.
+     * Direct verified hook from {@code Lska;->p(Lmnt;)V} on wrapper state transitions.
      */
     public static void onSkaStateChanged(Object skaWrapper, Object mntState) {
         if (skaWrapper != null) {
@@ -382,6 +418,11 @@ public final class NetworkQualityManager {
             try { BackgroundAudioPlayer.registerNativeSka(skaWrapper); } catch (Throwable ignored) {}
         }
         String stateName = mntState == null ? "" : mntState.toString();
+        if ("STOPPED".equals(stateName)) {
+            // Stream closed completely; reopening the same channel later counts as a fresh playback start.
+            lastLoadedStreamKey = null;
+            return;
+        }
         if ("PLAYING".equals(stateName)) {
             if (app.morphe.extension.ads.BlockAdsPatch.isNativePlaybackSuppressed()) {
                 app.morphe.extension.ads.BlockAdsPatch.enforceNativeSuppressionNow();
@@ -389,7 +430,8 @@ public final class NetworkQualityManager {
             }
             try { BackgroundAudioPlayer.onNativeSkaPlaying(); } catch (Throwable ignored) {}
             ensureInitialized();
-            if (isEnabled() && !manualAudioOnly && streamQualityPending) {
+            // Fallback only if qualities were not yet populated at READY.
+            if (isEnabled() && !manualOverrideActive && !manualAudioOnly && pendingStreamStartApply) {
                 Object ivs = resolveActiveNativeIvs();
                 applyEventDrivenQuality(skaWrapper, ivs, "PLAYING");
             }
@@ -403,55 +445,41 @@ public final class NetworkQualityManager {
         String preset = presetFor(net);
         String applied = applyQualityToNativeAndIvs(wrapper, ivs, preset);
         if (applied != null) {
-            lastAppliedStreamSeq = streamLoadSeq;
-            streamQualityPending = false;
+            pendingStreamStartApply = false;
             Log.i(TAG, "Applied native stream quality (" + triggerState + "): " + applied
                     + " (preset=" + preset + ", network=" + net + ")");
-            // Single lightweight verify pass in case Twitch's async Rx presenter writes a saved quality once.
-            final int seq = streamLoadSeq;
-            MAIN.postDelayed(() -> {
-                if (seq != streamLoadSeq || !isEnabled() || manualAudioOnly) return;
-                Object curIvs = resolveActiveNativeIvs();
-                Object curWrapper = lastNativeWrapper.get();
-                if (curIvs != null) {
-                    applyQualityToNativeAndIvs(curWrapper, curIvs, presetFor(currentNetworkType()));
-                }
-            }, 750L);
         }
     }
 
-    /** Called from {@code BlockAdsPatch.overrideStreamUri} whenever a new live stream URL is built. */
+    private static String buildStreamKey(Object svtMetadata) {
+        if (svtMetadata == null) return null;
+        try {
+            Object mode = svtMetadata.getClass().getMethod("e").invoke(svtMetadata);
+            Object chan = svtMetadata.getClass().getMethod("d").invoke(svtMetadata);
+            Object id = svtMetadata.getClass().getMethod("b").invoke(svtMetadata);
+            String m = mode == null ? "" : mode.toString();
+            String c = chan == null ? "" : chan.toString().trim().toLowerCase(Locale.ROOT);
+            String i = id == null ? "" : id.toString();
+            if (m.isEmpty() && c.isEmpty() && i.isEmpty()) return null;
+            return m + "|" + c + "|" + i;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** Legacy hook kept for ABI compatibility (no longer starts polling loops). */
     public static void onNewNativeStreamUri() {
         ensureInitialized();
-        streamLoadSeq++;
-        lastStreamUriAtMs = SystemClock.uptimeMillis();
-        streamQualityPending = true;
-        manualAudioOnly = false;
-        updateCachedAudioOnly(false);
-        if (!isEnabled()) return;
-        Object wrapper = lastNativeWrapper.get();
-        Object ivs = lastNativeIvsPlayer.get();
-        if (wrapper != null || ivs != null) {
-            lastAppliedStreamSeq = streamLoadSeq;
-            startNativeStartupPoll();
-        }
     }
 
-    /** Called from {@code DanmakuPatch.onPlayerStateChanged} when Twitch's player enters PLAYING. */
+    /** Legacy hook kept for ABI compatibility (event-driven {@code onSkaReady}/{@code onSkaStateChanged} handles startup). */
     public static void onNativePlayerPlaying() {
         ensureInitialized();
-        if (!isEnabled() || manualAudioOnly || !streamQualityPending) return;
-        Object wrapper = lastNativeWrapper.get();
-        Object ivs = lastNativeIvsPlayer.get();
-        if (wrapper != null || ivs != null) {
-            lastAppliedStreamSeq = streamLoadSeq;
-            startNativeStartupPoll();
-        }
     }
 
     /**
-     * Called from {@code BlockAdsPatch.onPlayerEvent(player, ...)} on every native player event.
-     * {@code player} is Twitch's native IVS player wrapper holding the live {@code MediaPlayer}.
+     * Called from {@code BlockAdsPatch.onPlayerEvent(player, ...)} to keep handles bound without
+     * ever triggering quality overrides during playback.
      */
     public static void onNativePlayerEvent(Object playerWrapper) {
         if (playerWrapper == null) return;
@@ -483,88 +511,10 @@ public final class NetworkQualityManager {
     private static void bindNativeCandidateInternal(Object candidate) {
         ResolvedNative resolved = resolveNativeIvs(candidate);
         if (resolved == null || resolved.ivsPlayer == null) return;
-
-        Object prevIvs = lastNativeIvsPlayer.get();
-        boolean newPlayerInstance = prevIvs != resolved.ivsPlayer;
         if (resolved.wrapper != null) {
             lastNativeWrapper = new WeakReference<>(resolved.wrapper);
         }
         lastNativeIvsPlayer = new WeakReference<>(resolved.ivsPlayer);
-
-        if (!isEnabled()) return;
-        if (newPlayerInstance || lastAppliedStreamSeq != streamLoadSeq) {
-            lastAppliedStreamSeq = streamLoadSeq;
-            streamQualityPending = true;
-            startNativeStartupPoll();
-        }
-    }
-
-    private static void startNativeStartupPoll() {
-        final int gen = ++activePollGeneration;
-        scheduleNativeStartupAttempt(gen, 0, 0);
-    }
-
-    private static void scheduleNativeStartupAttempt(int gen, int attempt, int verifyPass) {
-        long delay;
-        if (verifyPass == 1) {
-            delay = 800L;
-        } else if (verifyPass == 2) {
-            delay = 1400L;
-        } else {
-            delay = attempt == 0 ? 150L : NATIVE_POLL_INTERVAL_MS;
-        }
-        MAIN.postDelayed(() -> {
-            if (gen != activePollGeneration || !isEnabled() || manualAudioOnly) return;
-            Object ivs = lastNativeIvsPlayer.get();
-            Object wrapper = lastNativeWrapper.get();
-            if (wrapper != null) {
-                ResolvedNative refreshed = resolveNativeIvs(wrapper);
-                if (refreshed != null && refreshed.ivsPlayer != null) {
-                    ivs = refreshed.ivsPlayer;
-                    lastNativeIvsPlayer = new WeakReference<>(ivs);
-                }
-            }
-            if (ivs == null) {
-                if (verifyPass == 0 && attempt + 1 < NATIVE_MAX_POLL_ATTEMPTS) {
-                    scheduleNativeStartupAttempt(gen, attempt + 1, 0);
-                }
-                return;
-            }
-
-            String state = readIvsState(ivs);
-            if ("ENDED".equals(state)) return;
-
-            // Avoid matching stale cached qualities from a previously watched stream on the reused IVS player.
-            long sinceUriMs = SystemClock.uptimeMillis() - lastStreamUriAtMs;
-            boolean readyForQuality = "PLAYING".equals(state) || "READY".equals(state)
-                    || ("BUFFERING".equals(state) && sinceUriMs >= STALE_QUALITY_GUARD_MS);
-            if (!readyForQuality && verifyPass == 0) {
-                if (attempt + 1 < NATIVE_MAX_POLL_ATTEMPTS) {
-                    scheduleNativeStartupAttempt(gen, attempt + 1, 0);
-                }
-                return;
-            }
-
-            NetworkType net = currentNetworkType();
-            lastDispatchedNetwork = net;
-            String preset = presetFor(net);
-            String applied = applyQualityToNativeAndIvs(wrapper, ivs, preset);
-            if (applied != null) {
-                if (verifyPass == 0) {
-                    Log.i(TAG, "Applied native stream quality: " + applied
-                            + " (preset=" + preset + ", network=" + net + ", state=" + state + ")");
-                    scheduleNativeStartupAttempt(gen, attempt + 1, 1);
-                } else if (verifyPass == 1) {
-                    scheduleNativeStartupAttempt(gen, attempt + 1, 2);
-                } else {
-                    streamQualityPending = false;
-                }
-                return;
-            }
-            if (verifyPass == 0 && attempt + 1 < NATIVE_MAX_POLL_ATTEMPTS) {
-                scheduleNativeStartupAttempt(gen, attempt + 1, 0);
-            }
-        }, delay);
     }
 
     /**
@@ -577,12 +527,36 @@ public final class NetworkQualityManager {
     private static String applyQualityToNativeAndIvs(Object wrapper, Object ivsPlayer, String preset) {
         String applied = applyQualityInternal(wrapper, ivsPlayer, preset, 0);
         if (applied != null) {
+            boolean isAuto = "auto".equals(normalizePreset(preset)) || "Auto".equalsIgnoreCase(applied);
+            syncTwitchQualityLabel(isAuto ? "auto" : applied);
             boolean isAudio = "audio_only".equals(normalizePreset(preset))
                     || applied.toLowerCase(Locale.ROOT).contains("audio")
                     || applied.contains("音声のみ");
             updateCachedAudioOnly(isAudio);
         }
         return applied;
+    }
+
+    /**
+     * Synchronizes Twitch's own controller quality label field ({@code Lsl2.v:Ljava/lang/String;})
+     * so Twitch's VideoStats {@code Quality} display and options gear menu match the applied quality.
+     */
+    private static void syncTwitchQualityLabel(String qualityName) {
+        if (qualityName == null || qualityName.isEmpty()) return;
+        Object controller = lastNativeController.get();
+        if (controller == null) return;
+        try {
+            for (Class<?> c = controller.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    Field f = c.getDeclaredField("v");
+                    if (f.getType() == String.class) {
+                        f.setAccessible(true);
+                        f.set(controller, qualityName);
+                        return;
+                    }
+                } catch (NoSuchFieldException ignored) {}
+            }
+        } catch (Throwable ignored) {}
     }
 
     private static String applyQualityInternal(Object wrapper, Object ivsPlayer, String preset, int capMaxHeight) {
@@ -778,7 +752,12 @@ public final class NetworkQualityManager {
                 }
             }
             if (setter != null) {
-                setter.invoke(wrapper, qualityName, Boolean.FALSE);
+                INTERNAL_QUALITY_APPLY.set(Boolean.TRUE);
+                try {
+                    setter.invoke(wrapper, qualityName, Boolean.FALSE);
+                } finally {
+                    INTERNAL_QUALITY_APPLY.remove();
+                }
                 return true;
             }
         } catch (Throwable ignored) {}
@@ -930,14 +909,14 @@ public final class NetworkQualityManager {
     }
 
     private static void scheduleStaggeredNetworkChecks() {
-        MAIN.removeCallbacks(CHECK_NET_250);
-        MAIN.removeCallbacks(CHECK_NET_900);
-        MAIN.removeCallbacks(CHECK_NET_1800);
-        MAIN.postDelayed(CHECK_NET_250, 250L);
-        MAIN.postDelayed(CHECK_NET_900, 900L);
-        MAIN.postDelayed(CHECK_NET_1800, 1800L);
+        MAIN.removeCallbacks(CHECK_NET_DEBOUNCED);
+        MAIN.postDelayed(CHECK_NET_DEBOUNCED, NETWORK_DEBOUNCE_MS);
     }
 
+    /**
+     * Trigger 2: fires ONLY when an actual Mobile <-> Wi-Fi transition occurred.
+     * Clears any previous manual quality override so the new network's preset takes effect.
+     */
     private static void evaluateAndDispatchNetworkChange(boolean showSnackbar) {
         Context ctx = Utils.getContext();
         if (ctx == null) return;
@@ -946,6 +925,7 @@ public final class NetworkQualityManager {
         lastDispatchedNetwork = detected;
         if (!isEnabled()) return;
 
+        manualOverrideActive = false;
         String preset = presetFor(detected);
         applyToAllActivePlayers(detected, preset, showSnackbar);
     }
@@ -996,64 +976,64 @@ public final class NetworkQualityManager {
     private static NetworkType detectNetworkType(Context context) {
         try {
             ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
-            if (cm == null) return NetworkType.WIFI;
+            if (cm == null) {
+                return lastDispatchedNetwork != null ? lastDispatchedNetwork : NetworkType.MOBILE;
+            }
 
             Network active = cm.getActiveNetwork();
             if (active != null) {
                 NetworkCapabilities activeCaps = cm.getNetworkCapabilities(active);
                 if (activeCaps != null) {
-                    // On Android 10+, even VPN active networks inherit the underlying physical transport.
                     boolean hasWifi = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                             || activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
                     boolean hasCell = activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
-                    if (hasWifi && !hasCell) return NetworkType.WIFI;
                     if (hasCell && !hasWifi) return NetworkType.MOBILE;
-                }
-            }
+                    if (hasWifi && !hasCell) return NetworkType.WIFI;
 
-            // Active network is a VPN without underlying transport flags or ambiguous:
-            // inspect physical internet-capable networks, strongly preferring VALIDATED ones.
-            boolean validatedWifi = false;
-            boolean validatedCell = false;
-            boolean anyWifi = false;
-            boolean anyCell = false;
-            Network[] all = cm.getAllNetworks();
-            if (all != null) {
-                for (Network net : all) {
-                    if (net == null) continue;
-                    NetworkCapabilities caps = cm.getNetworkCapabilities(net);
-                    if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
-                    if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
-                    boolean validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
-                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                        anyWifi = true;
-                        if (validated) validatedWifi = true;
-                    } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
-                        anyCell = true;
-                        if (validated) validatedCell = true;
+                    // Ambiguous active transport (e.g. VPN without inherited transport flags):
+                    // inspect VALIDATED non-VPN physical networks only (never trust unvalidated/dormant Wi-Fi).
+                    boolean validatedWifi = false;
+                    boolean validatedCell = false;
+                    Network[] all = cm.getAllNetworks();
+                    if (all != null) {
+                        for (Network net : all) {
+                            if (net == null) continue;
+                            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                            if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
+                            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) continue;
+                            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                                    || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                                validatedWifi = true;
+                            } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                                validatedCell = true;
+                            }
+                        }
                     }
+                    if (validatedCell && !validatedWifi) return NetworkType.MOBILE;
+                    if (validatedWifi && !validatedCell) return NetworkType.WIFI;
+
+                    // Final authoritative tie-breaker: Android's metered flag.
+                    boolean notMetered = activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+                    return (!notMetered || cm.isActiveNetworkMetered()) ? NetworkType.MOBILE : NetworkType.WIFI;
                 }
             }
-            if (validatedWifi) return NetworkType.WIFI;
-            if (validatedCell) return NetworkType.MOBILE;
-            if (anyWifi && !anyCell) return NetworkType.WIFI;
-            if (anyCell && !anyWifi) return NetworkType.MOBILE;
-            if (anyWifi) return NetworkType.WIFI;
 
+            // Active network momentarily unavailable (e.g. cellular tower handover):
+            // check activeNetworkInfo / metered flag, or preserve last known network instead of
+            // blindly falling back to WIFI.
             NetworkInfo info = cm.getActiveNetworkInfo();
             if (info != null && info.isConnected()) {
                 int t = info.getType();
+                if (t == ConnectivityManager.TYPE_MOBILE) return NetworkType.MOBILE;
                 if (t == ConnectivityManager.TYPE_WIFI || t == ConnectivityManager.TYPE_ETHERNET) {
                     return NetworkType.WIFI;
                 }
-                if (t == ConnectivityManager.TYPE_MOBILE) {
-                    return NetworkType.MOBILE;
-                }
             }
-            return cm.isActiveNetworkMetered() ? NetworkType.MOBILE : NetworkType.WIFI;
+            if (cm.isActiveNetworkMetered()) return NetworkType.MOBILE;
+            return lastDispatchedNetwork != null ? lastDispatchedNetwork : NetworkType.MOBILE;
         } catch (Throwable ignored) {
-            return NetworkType.WIFI;
+            return lastDispatchedNetwork != null ? lastDispatchedNetwork : NetworkType.MOBILE;
         }
     }
 

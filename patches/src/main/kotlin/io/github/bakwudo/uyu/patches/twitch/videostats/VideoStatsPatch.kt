@@ -87,6 +87,8 @@ internal val videoStatsPatch = bytecodePatch {
                 if-eqz v1, :kizu_vs_null
                 invoke-virtual { p0 }, Lsl2;->s1()Ljava/lang/String;
                 move-result-object v2
+                invoke-static { v0, v2 }, Lapp/morphe/extension/videostats/VideoStatsRuntime;->resolveQualityLabel(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;
+                move-result-object v2
                 if-nez v2, :kizu_vs_has_quality
                 const-string v2, ""
                 :kizu_vs_has_quality

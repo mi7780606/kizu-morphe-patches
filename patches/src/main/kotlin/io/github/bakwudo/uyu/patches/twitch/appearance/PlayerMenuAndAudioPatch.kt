@@ -95,6 +95,7 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
         hookClassicStreamSettingsAttach()
         hookComposeStreamSettingsSheet()
         hookSkaNativePlayerLifecycle()
+        hookManualQualitySelection()
         hookNativeAudioFocusAndPortalPlayers()
         hookTheatrePipController()
         hookPictureInPictureCalls()
@@ -157,6 +158,52 @@ private fun BytecodePatchContext.hookSkaNativePlayerLifecycle() {
                 "invoke-static { v2, v3 }, $NET_QUALITY_MGR->onSkaReady(Ljava/lang/Object;Ljava/lang/Object;)V",
             )
         }
+    }
+}
+
+/**
+ * Hooks Twitch 31.3.1's verified user manual quality selection entry points so manual choices
+ * are preserved until the next stream load or Mobile <-> Wi-Fi switch:
+ * - Classic Live Theatre: `Liuz;->R(Ljava/lang/String;)V` (regs=4, ins=2 -> p1=v3)
+ * - Classic VOD Theatre:  `Lp090;->X0(Ljava/lang/Integer;Ljava/lang/String;)V` (regs=5, ins=3 -> p2=v4)
+ * - Compose / Vertical:   `Lmq70;->j2(Ljava/lang/String;)V` (regs=10, ins=2 -> p1=v9)
+ */
+private fun BytecodePatchContext.hookManualQualitySelection() {
+    classDefByOrNull("Liuz;")?.let { cls ->
+        mutableClassDefBy(cls.type).methods.singleOrNull {
+            it.name == "R" &&
+                it.parameterTypes.size == 1 &&
+                it.parameterTypes[0].toString() == "Ljava/lang/String;" &&
+                it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static { p1 }, $NET_QUALITY_MGR->onUserManualQualitySelected(Ljava/lang/String;)V",
+        )
+    }
+
+    classDefByOrNull("Lp090;")?.let { cls ->
+        mutableClassDefBy(cls.type).methods.singleOrNull {
+            it.name == "X0" &&
+                it.parameterTypes.size == 2 &&
+                it.parameterTypes[0].toString() == "Ljava/lang/Integer;" &&
+                it.parameterTypes[1].toString() == "Ljava/lang/String;" &&
+                it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static { p2 }, $NET_QUALITY_MGR->onUserManualQualitySelected(Ljava/lang/String;)V",
+        )
+    }
+
+    classDefByOrNull("Lmq70;")?.let { cls ->
+        mutableClassDefBy(cls.type).methods.singleOrNull {
+            it.name == "j2" &&
+                it.parameterTypes.size == 1 &&
+                it.parameterTypes[0].toString() == "Ljava/lang/String;" &&
+                it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static { p1 }, $NET_QUALITY_MGR->onUserManualQualitySelected(Ljava/lang/String;)V",
+        )
     }
 }
 

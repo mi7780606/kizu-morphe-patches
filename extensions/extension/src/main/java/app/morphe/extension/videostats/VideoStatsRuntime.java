@@ -4,10 +4,12 @@ import android.util.Log;
 import android.view.View;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
 
+import app.morphe.extension.player.NetworkQualityManager;
 import app.morphe.extension.settings.Settings;
 
 /**
@@ -33,6 +35,43 @@ public final class VideoStatsRuntime {
             cachedBridgeMethod = null;
         }
         playerContext = new WeakReference<>(candidate);
+        try { NetworkQualityManager.registerNativeController(candidate); } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Resolves the live IVS rendition label for Twitch's VideoStats {@code Quality} field so it
+     * always matches the actual downloaded stream quality rather than a stale {@code Lsl2.v} cache.
+     */
+    public static String resolveQualityLabel(Object skaWrapper, String fallbackLabel) {
+        if (skaWrapper != null) {
+            try {
+                Method getQuality = skaWrapper.getClass().getMethod("c");
+                Object quality = getQuality.invoke(skaWrapper);
+                if (quality != null) {
+                    Method getName = quality.getClass().getMethod("getName");
+                    Object nameObj = getName.invoke(quality);
+                    String liveName = nameObj instanceof String s ? s.trim() : "";
+                    if (!liveName.isEmpty()) {
+                        boolean autoMode = false;
+                        try {
+                            Field ivsField = skaWrapper.getClass().getDeclaredField("t");
+                            ivsField.setAccessible(true);
+                            Object ivs = ivsField.get(skaWrapper);
+                            if (ivs != null) {
+                                Method isAuto = ivs.getClass().getMethod("isAutoQualityMode");
+                                Object autoObj = isAuto.invoke(ivs);
+                                autoMode = Boolean.TRUE.equals(autoObj);
+                            }
+                        } catch (Throwable ignored) {}
+                        if (autoMode && !"auto".equalsIgnoreCase(liveName)) {
+                            return liveName + " (Auto)";
+                        }
+                        return liveName;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return fallbackLabel != null ? fallbackLabel : "";
     }
 
     public static boolean enabled() {
