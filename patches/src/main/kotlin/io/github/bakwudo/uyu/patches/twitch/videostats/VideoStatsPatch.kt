@@ -52,15 +52,59 @@ internal val videoStatsPatch = bytecodePatch {
         if (!hasX2 || !hasR0 || !hasS1) {
             throw PatchException("Video Stats: verified Lsl2 getters (x2/R0/s1) missing in target APK.")
         }
-        val factoryClass = classDefByOrNull("Lu480;")
-            ?: throw PatchException("Video Stats: verified Lu480 factory class not found.")
-        val hasFactory = factoryClass.methods.any {
+        val factoryClass = mutableClassDefBy("Lu480;")
+        val factoryMethod = factoryClass.methods.firstOrNull {
             it.name == "a" &&
                 it.parameterTypes.map(CharSequence::toString) == listOf("Lska;", "Llvt;", "Landroid/view/View;", "Ljava/lang/String;") &&
                 it.returnType == "Ltv/twitch/android/shared/player/models/VideoStats;"
-        }
-        if (!hasFactory) {
-            throw PatchException("Video Stats: verified Lu480;->a(Lska;Llvt;View;String)VideoStats not found.")
+        } ?: throw PatchException("Video Stats: verified Lu480;->a(Lska;Llvt;View;String)VideoStats not found.")
+
+        // Hook Twitch's own VideoStats factory so Twitch's native Video Stats overlay
+        // always displays the live IVS quality (e.g. "360p" or "360p (Auto)") instead of a stale Lsl2.v cache.
+        // Verified Lu480;->a has .registers 35 (ins=4, outs=19) -> p0=v31 (Lska), p3=v34 (String);
+        // original instructions 0..1 immediately overwrite v0 and v1 via move-object/from16.
+        factoryMethod.addInstructions(
+            0,
+            """
+            move-object/from16 v0, p0
+            move-object/from16 v1, p3
+            invoke-static { v0, v1 }, Lapp/morphe/extension/videostats/VideoStatsRuntime;->resolveQualityLabel(Ljava/lang/Object;Ljava/lang/String;)Ljava/lang/String;
+            move-result-object v0
+            move-object/from16 p3, v0
+            """.trimIndent(),
+        )
+
+        // Hook Lsl2;->s1()Ljava/lang/String; and its ad-wrapper delegates Lt90;->s1() and Ly90;->s1()
+        // so Classic Theatre's gear menu (Las10;->D2 -> Lgt10;->B) always shows the checkmark on
+        // the live IVS rendition ("auto" or exact Quality.getName()).
+        controller.methods.firstOrNull {
+            it.name == "s1" && it.parameterTypes.isEmpty() && it.returnType == "Ljava/lang/String;"
+        }?.addInstructions(
+            0,
+            """
+            invoke-static { p0 }, Lapp/morphe/extension/videostats/VideoStatsRuntime;->resolveControllerQuality(Ljava/lang/Object;)Ljava/lang/String;
+            move-result-object v0
+            return-object v0
+            """.trimIndent(),
+        ) ?: throw PatchException("Video Stats: verified Lsl2;->s1()String not found.")
+
+        listOf("Lt90;", "Ly90;").forEach { wrapperType ->
+            val wrapperDef = classDefByOrNull(wrapperType) ?: return@forEach
+            val wrapperClass = mutableClassDefBy(wrapperDef.type)
+            val s1 = wrapperClass.methods.firstOrNull {
+                it.name == "s1" && it.parameterTypes.isEmpty() && it.returnType == "Ljava/lang/String;"
+            } ?: return@forEach
+            // Both Lt90;->s1() and Ly90;->s1() start at index 0 with `iget-object v0, v0, <cls>->f:<Lsl2 subclass>`.
+            if (s1.instructions.size >= 2 && s1.instructions[0].opcode == Opcode.IGET_OBJECT) {
+                s1.addInstructions(
+                    1,
+                    """
+                    invoke-static { v0 }, Lapp/morphe/extension/videostats/VideoStatsRuntime;->resolveControllerQuality(Ljava/lang/Object;)Ljava/lang/String;
+                    move-result-object v0
+                    return-object v0
+                    """.trimIndent(),
+                )
+            }
         }
 
         // Add direct non-reflective helper onto Lsl2; (.registers 6 -> v0..v3 locals, p0=v4 Lsl2, p1=v5 View).

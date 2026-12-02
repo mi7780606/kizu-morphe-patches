@@ -52,17 +52,7 @@ public final class VideoStatsRuntime {
                     Object nameObj = getName.invoke(quality);
                     String liveName = nameObj instanceof String s ? s.trim() : "";
                     if (!liveName.isEmpty()) {
-                        boolean autoMode = false;
-                        try {
-                            Field ivsField = skaWrapper.getClass().getDeclaredField("t");
-                            ivsField.setAccessible(true);
-                            Object ivs = ivsField.get(skaWrapper);
-                            if (ivs != null) {
-                                Method isAuto = ivs.getClass().getMethod("isAutoQualityMode");
-                                Object autoObj = isAuto.invoke(ivs);
-                                autoMode = Boolean.TRUE.equals(autoObj);
-                            }
-                        } catch (Throwable ignored) {}
+                        boolean autoMode = isSkaAutoQualityMode(skaWrapper);
                         if (autoMode && !"auto".equalsIgnoreCase(liveName)) {
                             return liveName + " (Auto)";
                         }
@@ -72,6 +62,92 @@ public final class VideoStatsRuntime {
             } catch (Throwable ignored) {}
         }
         return fallbackLabel != null ? fallbackLabel : "";
+    }
+
+    /**
+     * Resolves the exact Twitch quality option key for {@code Lsl2;->s1()} / {@code Lt90;->s1()} /
+     * {@code Ly90;->s1()} so Classic Theatre's gear menu ({@code Las10;->D2} / {@code Lgt10;->B})
+     * always checks the live IVS rendition ({@code "auto"} in Auto mode, or exact
+     * {@code Quality.getName()} in manual/preset mode) and keeps {@code Lsl2.v} synchronized.
+     */
+    public static String resolveControllerQuality(Object sl2Controller) {
+        if (sl2Controller == null) return null;
+        String fallback = readControllerV(sl2Controller);
+        try {
+            Object ska = invokeCachedNoArg(sl2Controller, "x2");
+            if (ska != null) {
+                if (isSkaAutoQualityMode(ska)) {
+                    writeControllerV(sl2Controller, "auto");
+                    return "auto";
+                }
+                Object quality = invokeCachedNoArg(ska, "c");
+                if (quality != null) {
+                    Object nameObj = invokeCachedNoArg(quality, "getName");
+                    String liveName = nameObj instanceof String s ? s.trim() : "";
+                    if (!liveName.isEmpty()) {
+                        writeControllerV(sl2Controller, liveName);
+                        return liveName;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return fallback;
+    }
+
+    private static boolean isSkaAutoQualityMode(Object skaWrapper) {
+        try {
+            Field ivsField = skaWrapper.getClass().getDeclaredField("t");
+            ivsField.setAccessible(true);
+            Object ivs = ivsField.get(skaWrapper);
+            if (ivs != null) {
+                Object autoObj = invokeCachedNoArg(ivs, "isAutoQualityMode");
+                return Boolean.TRUE.equals(autoObj);
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static Object invokeCachedNoArg(Object target, String methodName) throws Exception {
+        Class<?> type = target.getClass();
+        String key = type.getName() + "#" + methodName;
+        Method method = METHOD_CACHE.get(key);
+        if (method == null) {
+            method = type.getMethod(methodName);
+            method.setAccessible(true);
+            METHOD_CACHE.putIfAbsent(key, method);
+        }
+        return method.invoke(target);
+    }
+
+    private static String readControllerV(Object controller) {
+        try {
+            for (Class<?> c = controller.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    Field f = c.getDeclaredField("v");
+                    if (f.getType() == String.class) {
+                        f.setAccessible(true);
+                        Object val = f.get(controller);
+                        return val instanceof String s ? s : null;
+                    }
+                } catch (NoSuchFieldException ignored) {}
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static void writeControllerV(Object controller, String value) {
+        try {
+            for (Class<?> c = controller.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+                try {
+                    Field f = c.getDeclaredField("v");
+                    if (f.getType() == String.class) {
+                        f.setAccessible(true);
+                        f.set(controller, value);
+                        return;
+                    }
+                } catch (NoSuchFieldException ignored) {}
+            }
+        } catch (Throwable ignored) {}
     }
 
     public static boolean enabled() {

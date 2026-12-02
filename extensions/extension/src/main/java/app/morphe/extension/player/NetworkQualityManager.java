@@ -602,6 +602,10 @@ public final class NetworkQualityManager {
                     if (ctrl != null) {
                         Method emit = ctrl.getClass().getMethod("emitQualities");
                         emit.invoke(ctrl);
+                        try {
+                            Method emitStats = ctrl.getClass().getMethod("emitStats");
+                            emitStats.invoke(ctrl);
+                        } catch (Throwable ignored) {}
                     }
                 } catch (Throwable ignored) {}
             }
