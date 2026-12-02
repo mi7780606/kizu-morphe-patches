@@ -39,6 +39,7 @@ public final class NetworkQualityManager {
     private static final String IVS_PKG = "com.amazonaws.ivs.player.";
     private static final long NETWORK_DEBOUNCE_MS = 400L;
     private static final long MANUAL_RELOAD_WINDOW_MS = 2500L;
+    private static final long RN_STARTUP_GUARD_MS = 800L;
 
     public static final String[] PRESET_VALUES = {
             "auto",
@@ -83,8 +84,15 @@ public final class NetworkQualityManager {
     private static volatile WeakReference<Object> lastNativeController = new WeakReference<>(null);
     private static volatile WeakReference<Object> lastNativeWrapper = new WeakReference<>(null);
     private static volatile WeakReference<Object> lastNativeIvsPlayer = new WeakReference<>(null);
+    private static volatile WeakReference<Object> lastRnPlayerView = new WeakReference<>(null);
+    private static volatile WeakReference<Object> lastPortalIvsPlayer = new WeakReference<>(null);
     private static volatile String lastLoadedStreamKey;
+    private static volatile String lastRnLoadedUrl;
     private static volatile boolean pendingStreamStartApply;
+    private static volatile boolean pendingRnStreamStartApply;
+    private static volatile long lastRnAutoAppliedAtMs;
+    private static volatile boolean rnStartupGuardConsumed;
+    private static volatile String lastPortalAppliedKey;
     private static volatile boolean manualOverrideActive;
     private static volatile long lastManualSelectAtMs;
     private static volatile boolean manualAudioOnly;
@@ -407,6 +415,206 @@ public final class NetworkQualityManager {
         }
         if (!isEnabled() || manualOverrideActive || manualAudioOnly || !pendingStreamStartApply) return;
         applyEventDrivenQuality(skaWrapper, ivsMediaPlayer, "READY");
+    }
+
+    /**
+     * Intercepts Vertical / Compose Theatre's automatic quality restoration calls in
+     * {@code Lmq70;-><init>} and {@code Lcq70;->emit(Lurt)}. Without this interception,
+     * {@code Lcq70} runs asynchronously right after {@code onSkaReady} and overwrites the
+     * mobile/Wi-Fi quality preset with Twitch's saved {@code Lv280} preference (e.g. "auto"/1080p).
+     */
+    public static void interceptLmq70AutoQuality(Object skaWrapper, String twitchSavedQuality, boolean force) {
+        ensureInitialized();
+        Object ivs = null;
+        if (skaWrapper != null) {
+            lastNativeWrapper = new WeakReference<>(skaWrapper);
+            try { BackgroundAudioPlayer.registerNativeSka(skaWrapper); } catch (Throwable ignored) {}
+            ResolvedNative resolved = resolveNativeIvs(skaWrapper);
+            if (resolved != null && resolved.ivsPlayer != null) {
+                ivs = resolved.ivsPlayer;
+                lastNativeIvsPlayer = new WeakReference<>(ivs);
+            }
+        }
+        if (!isEnabled() || manualOverrideActive || manualAudioOnly) {
+            invokeWrapperQualitySetter(skaWrapper, twitchSavedQuality, force);
+            return;
+        }
+        clearSkaPendingQuality(skaWrapper);
+        if (ivs != null) {
+            NetworkType net = currentNetworkType();
+            lastDispatchedNetwork = net;
+            String preset = presetFor(net);
+            String applied = applyQualityToNativeAndIvs(skaWrapper, ivs, preset);
+            if (applied != null) {
+                pendingStreamStartApply = false;
+                Log.i(TAG, "Blocked Lmq70/Lcq70 saved-quality overwrite (" + twitchSavedQuality
+                        + "); kept " + applied + " (preset=" + preset + ", network=" + net + ")");
+                return;
+            }
+        }
+        pendingStreamStartApply = true;
+    }
+
+    private static void clearSkaPendingQuality(Object skaWrapper) {
+        if (skaWrapper == null) return;
+        try {
+            Field f = skaWrapper.getClass().getDeclaredField("E");
+            if (f.getType() == String.class) {
+                f.setAccessible(true);
+                f.set(skaWrapper, null);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Trigger 1 (pre-playback) for React Native Theatre ({@code TwitchIVSPlayerView.maybeLoad}).
+     */
+    public static void onRnPlayerLoad(Object rnPlayerView, String url) {
+        ensureInitialized();
+        if (rnPlayerView != null) {
+            lastRnPlayerView = new WeakReference<>(rnPlayerView);
+        }
+        boolean sameUrl = url != null && !url.isEmpty() && url.equals(lastRnLoadedUrl);
+        boolean isManualReload = manualOverrideActive
+                && (sameUrl || (SystemClock.uptimeMillis() - lastManualSelectAtMs) < MANUAL_RELOAD_WINDOW_MS);
+        if (isManualReload) {
+            pendingRnStreamStartApply = false;
+            return;
+        }
+        lastRnLoadedUrl = url;
+        manualOverrideActive = false;
+        manualAudioOnly = false;
+        updateCachedAudioOnly(false);
+        pendingRnStreamStartApply = true;
+        rnStartupGuardConsumed = false;
+        lastDispatchedNetwork = currentNetworkType();
+    }
+
+    /**
+     * Trigger 1 execution for React Native Theatre ({@code TwitchIVSPlayerView.handleStateChanged(READY)}),
+     * invoked right before {@code playbackIntent.onReady(player)} and {@code playerController.emitQualities()}.
+     */
+    public static void onRnPlayerReady(Object rnPlayerView, Object ivsPlayer) {
+        ensureInitialized();
+        if (rnPlayerView != null) {
+            lastRnPlayerView = new WeakReference<>(rnPlayerView);
+        }
+        if (!isEnabled() || manualOverrideActive || manualAudioOnly || !pendingRnStreamStartApply) return;
+        NetworkType net = currentNetworkType();
+        lastDispatchedNetwork = net;
+        String preset = presetFor(net);
+        String applied = applyQualityToRnPlayerView(rnPlayerView, ivsPlayer, preset);
+        if (applied != null) {
+            pendingRnStreamStartApply = false;
+            lastRnAutoAppliedAtMs = SystemClock.uptimeMillis();
+            rnStartupGuardConsumed = false;
+            Log.i(TAG, "Applied RN stream quality (READY): " + applied
+                    + " (preset=" + preset + ", network=" + net + ")");
+        }
+    }
+
+    /**
+     * Intercepts {@code TwitchIVSPlayerView.setQuality} and {@code setAutoQuality}.
+     * Allows our own internal apply, suppresses a single automatic RN JS startup restore within
+     * {@link #RN_STARTUP_GUARD_MS} of {@code onRnPlayerReady}, and preserves genuine user manual
+     * selections until the next stream load or Mobile <-> Wi-Fi switch.
+     */
+    public static boolean shouldAllowRnQualityCommand(Object rnPlayerView, String qualityName) {
+        if (Boolean.TRUE.equals(INTERNAL_QUALITY_APPLY.get())) return true;
+        if (rnPlayerView != null) {
+            lastRnPlayerView = new WeakReference<>(rnPlayerView);
+        }
+        if (isEnabled() && !manualOverrideActive && !rnStartupGuardConsumed
+                && (SystemClock.uptimeMillis() - lastRnAutoAppliedAtMs) < RN_STARTUP_GUARD_MS) {
+            rnStartupGuardConsumed = true;
+            Log.i(TAG, "Suppressed RN JS startup quality restore (" + qualityName + ")");
+            return false;
+        }
+        onUserManualQualitySelected(qualityName);
+        return true;
+    }
+
+    /**
+     * Trigger 1 (pre-playback) for Portal / Discovery Feed IVS players ({@code Lnzq.onStateChanged}).
+     * Applies the current network preset once per stream URL on READY/PLAYING.
+     */
+    public static void onPortalPlayerStateChanged(Object nzqListener, Object playerState) {
+        if (nzqListener == null || playerState == null) return;
+        String stateName = playerState.toString();
+        if (!"READY".equals(stateName) && !"PLAYING".equals(stateName)) return;
+        ensureInitialized();
+        try {
+            Field idField = nzqListener.getClass().getDeclaredField("a");
+            Field vmField = nzqListener.getClass().getDeclaredField("b");
+            idField.setAccessible(true);
+            vmField.setAccessible(true);
+            String playerId = (String) idField.get(nzqListener);
+            Object qzq = vmField.get(nzqListener);
+            if (playerId == null || qzq == null) return;
+            Field storeField = qzq.getClass().getDeclaredField("a");
+            storeField.setAccessible(true);
+            Object yqt = storeField.get(qzq);
+            if (yqt == null) return;
+            Method getEntry = yqt.getClass().getMethod("c", String.class);
+            Object xqt = getEntry.invoke(yqt, playerId);
+            if (xqt == null) return;
+            Field mpField = xqt.getClass().getDeclaredField("b");
+            Field urlField = xqt.getClass().getDeclaredField("e");
+            mpField.setAccessible(true);
+            urlField.setAccessible(true);
+            Object ivs = mpField.get(xqt);
+            Object urlObj = urlField.get(xqt);
+            if (ivs == null) return;
+            lastPortalIvsPlayer = new WeakReference<>(ivs);
+            if (!isEnabled() || manualAudioOnly) return;
+            String key = System.identityHashCode(ivs) + "|" + (urlObj == null ? playerId : urlObj.toString());
+            if (key.equals(lastPortalAppliedKey)) return;
+            NetworkType net = currentNetworkType();
+            lastDispatchedNetwork = net;
+            String preset = presetFor(net);
+            String applied = applyQualityInternal(null, ivs, preset, 0);
+            if (applied != null) {
+                lastPortalAppliedKey = key;
+                Log.i(TAG, "Applied Portal stream quality (" + stateName + "): " + applied
+                        + " (preset=" + preset + ", network=" + net + ")");
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static String applyQualityToRnPlayerView(Object rnPlayerView, Object ivsPlayer, String preset) {
+        Object ivs = ivsPlayer;
+        if (ivs == null && rnPlayerView != null) {
+            try {
+                Method getPlayer = rnPlayerView.getClass().getMethod("getPlayer");
+                ivs = getPlayer.invoke(rnPlayerView);
+            } catch (Throwable ignored) {}
+        }
+        if (ivs == null) return null;
+        String applied;
+        INTERNAL_QUALITY_APPLY.set(Boolean.TRUE);
+        try {
+            applied = applyQualityInternal(null, ivs, preset, 0);
+            if (applied != null && rnPlayerView != null) {
+                try {
+                    Field ctrlField = rnPlayerView.getClass().getDeclaredField("playerController");
+                    ctrlField.setAccessible(true);
+                    Object ctrl = ctrlField.get(rnPlayerView);
+                    if (ctrl != null) {
+                        Method emit = ctrl.getClass().getMethod("emitQualities");
+                        emit.invoke(ctrl);
+                    }
+                } catch (Throwable ignored) {}
+            }
+        } finally {
+            INTERNAL_QUALITY_APPLY.remove();
+        }
+        if (applied != null) {
+            boolean isAudio = "audio_only".equals(normalizePreset(preset))
+                    || applied.toLowerCase(Locale.ROOT).contains("audio")
+                    || applied.contains("音声のみ");
+            updateCachedAudioOnly(isAudio);
+        }
+        return applied;
     }
 
     /**
@@ -740,6 +948,10 @@ public final class NetworkQualityManager {
      * so Twitch's UI gear menu and presenter state stay synchronized and never revert IVS quality.
      */
     private static boolean invokeWrapperQualitySetter(Object wrapper, String qualityName) {
+        return invokeWrapperQualitySetter(wrapper, qualityName, false);
+    }
+
+    private static boolean invokeWrapperQualitySetter(Object wrapper, String qualityName, boolean force) {
         if (wrapper == null || qualityName == null || qualityName.isEmpty()) return false;
         try {
             Class<?> cls = wrapper.getClass();
@@ -754,7 +966,7 @@ public final class NetworkQualityManager {
             if (setter != null) {
                 INTERNAL_QUALITY_APPLY.set(Boolean.TRUE);
                 try {
-                    setter.invoke(wrapper, qualityName, Boolean.FALSE);
+                    setter.invoke(wrapper, qualityName, Boolean.valueOf(force));
                 } finally {
                     INTERNAL_QUALITY_APPLY.remove();
                 }
@@ -949,6 +1161,38 @@ public final class NetworkQualityManager {
                 if (res != null) {
                     appliedAny = true;
                     Log.i(TAG, "Switched native stream quality: " + res
+                            + " (" + type + " -> " + preset + ")");
+                }
+            }
+        }
+
+        Object rnView = lastRnPlayerView.get();
+        if (rnView != null && !manualAudioOnly) {
+            try {
+                Method getPlayer = rnView.getClass().getMethod("getPlayer");
+                Object rnIvs = getPlayer.invoke(rnView);
+                if (rnIvs != null && rnIvs != ivs) {
+                    String state = readIvsState(rnIvs);
+                    if ("PLAYING".equals(state) || "READY".equals(state) || "BUFFERING".equals(state)) {
+                        String res = applyQualityToRnPlayerView(rnView, rnIvs, preset);
+                        if (res != null) {
+                            appliedAny = true;
+                            Log.i(TAG, "Switched RN stream quality: " + res
+                                    + " (" + type + " -> " + preset + ")");
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        Object portalIvs = lastPortalIvsPlayer.get();
+        if (portalIvs != null && portalIvs != ivs && !manualAudioOnly) {
+            String state = readIvsState(portalIvs);
+            if ("PLAYING".equals(state) || "READY".equals(state) || "BUFFERING".equals(state)) {
+                String res = applyQualityInternal(null, portalIvs, preset, 0);
+                if (res != null) {
+                    appliedAny = true;
+                    Log.i(TAG, "Switched Portal stream quality: " + res
                             + " (" + type + " -> " + preset + ")");
                 }
             }

@@ -95,6 +95,8 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
         hookClassicStreamSettingsAttach()
         hookComposeStreamSettingsSheet()
         hookSkaNativePlayerLifecycle()
+        hookLmq70AutoQualityInterception()
+        hookRnPlayerAutoQuality()
         hookManualQualitySelection()
         hookNativeAudioFocusAndPortalPlayers()
         hookTheatrePipController()
@@ -159,6 +161,149 @@ private fun BytecodePatchContext.hookSkaNativePlayerLifecycle() {
             )
         }
     }
+
+    // 4. Lska;->start()V: when READY arrived with Lska.A == false (transitioning to PAUSED),
+    //    start() applies Lska.E and then invokes Player;->play()V at 0x003b. Hook right before
+    //    that first Player;->play()V so quality is applied before playback starts.
+    val startMethod = skaClass.methods.singleOrNull {
+        it.name == "start" && it.parameterTypes.isEmpty() && it.returnType == "V"
+    }
+    if (startMethod != null) {
+        val firstPlayIdx = startMethod.instructions.indexOfFirst { insn ->
+            if (insn.opcode != Opcode.INVOKE_INTERFACE) return@indexOfFirst false
+            val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: return@indexOfFirst false
+            ref.definingClass == "Lcom/amazonaws/ivs/player/Player;" && ref.name == "play" && ref.parameterTypes.isEmpty()
+        }
+        if (firstPlayIdx >= 0) {
+            val playerReg = (startMethod.instructions[firstPlayIdx] as FiveRegisterInstruction).registerC
+            startMethod.addInstructionsAtControlFlowLabel(
+                firstPlayIdx,
+                "invoke-static { p0, v$playerReg }, $NET_QUALITY_MGR->onSkaReady(Ljava/lang/Object;Ljava/lang/Object;)V",
+            )
+        }
+    }
+}
+
+/**
+ * Intercepts Vertical / Compose Theatre's automatic quality restoration calls (`Lska;->g(String, Z)V`)
+ * inside `Lcq70;->emit` (on `Lurt` READY event) and `Lmq70;-><init>` (on preloaded `Li150`), which
+ * otherwise overwrite mobile auto-quality with Twitch's saved `Lv280` preference ("auto"/1080p)
+ * immediately after `onSkaReady`.
+ */
+private fun BytecodePatchContext.hookLmq70AutoQualityInterception() {
+    fun interceptSkaQualityCalls(classType: String, methodName: String) {
+        val cls = classDefByOrNull(classType) ?: return
+        val mutableCls = mutableClassDefBy(cls.type)
+        mutableCls.methods.filter { it.name == methodName }.forEach { method ->
+            val indices = method.instructions.indices.filter { idx ->
+                val insn = method.instructions[idx]
+                if (insn.opcode != Opcode.INVOKE_VIRTUAL) return@filter false
+                val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: return@filter false
+                ref.definingClass == "Lska;" &&
+                    ref.name == "g" &&
+                    ref.parameterTypes.size == 2 &&
+                    ref.parameterTypes[0].toString() == "Ljava/lang/String;" &&
+                    ref.parameterTypes[1].toString() == "Z" &&
+                    ref.returnType == "V"
+            }
+            indices.asReversed().forEach { idx ->
+                val insn = method.instructions[idx] as FiveRegisterInstruction
+                method.replaceInstruction(
+                    idx,
+                    "invoke-static { v${insn.registerC}, v${insn.registerD}, v${insn.registerE} }, " +
+                        "$NET_QUALITY_MGR->interceptLmq70AutoQuality(Ljava/lang/Object;Ljava/lang/String;Z)V",
+                )
+            }
+        }
+    }
+
+    interceptSkaQualityCalls("Lcq70;", "emit")
+    interceptSkaQualityCalls("Lmq70;", "<init>")
+}
+
+/**
+ * Hooks React Native Theatre's IVS player (`Lcom/twitchrn/player/TwitchIVSPlayerView;`) for
+ * pre-playback auto-quality, RN UI label sync (`playerController.emitQualities()`), and manual
+ * quality selection preservation.
+ */
+private fun BytecodePatchContext.hookRnPlayerAutoQuality() {
+    val rnClassDef = classDefByOrNull("Lcom/twitchrn/player/TwitchIVSPlayerView;") ?: return
+    val rnClass = mutableClassDefBy(rnClassDef.type)
+
+    // 1. maybeLoad()V: notify after `iput-object v0, v4, TwitchIVSPlayerView;->loadedUrl:String`
+    rnClass.methods.singleOrNull {
+        it.name == "maybeLoad" && it.parameterTypes.isEmpty() && it.returnType == "V"
+    }?.let { method ->
+        val putIdx = method.instructions.indexOfFirst { insn ->
+            if (insn.opcode != Opcode.IPUT_OBJECT) return@indexOfFirst false
+            val ref = (insn as? ReferenceInstruction)?.reference as? FieldReference ?: return@indexOfFirst false
+            ref.definingClass == "Lcom/twitchrn/player/TwitchIVSPlayerView;" && ref.name == "loadedUrl"
+        }
+        if (putIdx >= 0) {
+            val putInsn = method.instructions[putIdx] as TwoRegisterInstruction
+            method.addInstructions(
+                putIdx + 1,
+                "invoke-static { v${putInsn.registerB}, v${putInsn.registerA} }, " +
+                    "$NET_QUALITY_MGR->onRnPlayerLoad(Ljava/lang/Object;Ljava/lang/String;)V",
+            )
+        }
+    }
+
+    // 2. handleStateChanged(Player$State)V: apply quality right before `playbackIntent.onReady(player)`
+    //    on READY so it runs before playback starts and before `playerController.emitQualities()`.
+    rnClass.methods.singleOrNull {
+        it.name == "handleStateChanged" &&
+            it.parameterTypes.size == 1 &&
+            it.parameterTypes[0].toString() == "Lcom/amazonaws/ivs/player/Player\$State;" &&
+            it.returnType == "V"
+    }?.let { method ->
+        val onReadyIdx = method.instructions.indexOfFirst { insn ->
+            if (insn.opcode != Opcode.INVOKE_VIRTUAL) return@indexOfFirst false
+            val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: return@indexOfFirst false
+            ref.definingClass == "Lcom/twitchrn/player/PlaybackIntent;" && ref.name == "onReady"
+        }
+        if (onReadyIdx >= 0) {
+            val playerReg = (method.instructions[onReadyIdx] as FiveRegisterInstruction).registerD
+            method.addInstructions(
+                onReadyIdx,
+                "invoke-static { p0, v$playerReg }, $NET_QUALITY_MGR->onRnPlayerReady(Ljava/lang/Object;Ljava/lang/Object;)V",
+            )
+        }
+    }
+
+    // 3. setQuality(String)V & setAutoQuality()V: suppress JS startup default-quality restore
+    //    within the brief startup guard window while preserving all genuine manual user picks.
+    rnClass.methods.singleOrNull {
+        it.name == "setQuality" &&
+            it.parameterTypes.size == 1 &&
+            it.parameterTypes[0].toString() == "Ljava/lang/String;" &&
+            it.returnType == "V"
+    }?.addInstructionsWithLabels(
+        0,
+        """
+        invoke-static { p0, p1 }, $NET_QUALITY_MGR->shouldAllowRnQualityCommand(Ljava/lang/Object;Ljava/lang/String;)Z
+        move-result v0
+        if-nez v0, :kizu_rn_allow_q
+        return-void
+        :kizu_rn_allow_q
+        nop
+        """.trimIndent(),
+    )
+
+    rnClass.methods.singleOrNull {
+        it.name == "setAutoQuality" && it.parameterTypes.isEmpty() && it.returnType == "V"
+    }?.addInstructionsWithLabels(
+        0,
+        """
+        const-string v1, "auto"
+        invoke-static { p0, v1 }, $NET_QUALITY_MGR->shouldAllowRnQualityCommand(Ljava/lang/Object;Ljava/lang/String;)Z
+        move-result v0
+        if-nez v0, :kizu_rn_allow_auto
+        return-void
+        :kizu_rn_allow_auto
+        nop
+        """.trimIndent(),
+    )
 }
 
 /**
@@ -246,7 +391,10 @@ private fun BytecodePatchContext.hookNativeAudioFocusAndPortalPlayers() {
                 it.returnType == "V"
         }?.addInstructions(
             0,
-            "invoke-static { p0, p1 }, $BLOCK_ADS_PATCH->onPortalPlayerStateChanged(Ljava/lang/Object;Ljava/lang/Object;)V",
+            """
+            invoke-static { p0, p1 }, $BLOCK_ADS_PATCH->onPortalPlayerStateChanged(Ljava/lang/Object;Ljava/lang/Object;)V
+            invoke-static { p0, p1 }, $NET_QUALITY_MGR->onPortalPlayerStateChanged(Ljava/lang/Object;Ljava/lang/Object;)V
+            """.trimIndent(),
         )
     }
 }
