@@ -20,6 +20,7 @@ import app.morphe.extension.Utils;
 import app.morphe.extension.ads.BlockAdsPatch;
 import app.morphe.extension.channelpoints.ChannelPoints;
 import app.morphe.extension.player.BackgroundAudioPlayer;
+import app.morphe.extension.player.NativeAudioModeController;
 import app.morphe.extension.settings.SettingsUi;
 import app.morphe.extension.settings.TwitchUi;
 
@@ -103,7 +104,8 @@ public final class MultiStreamManager {
             root.addView(header);
 
             boolean pipShowing = activePip != null && activePip.isShowing();
-            boolean audioOnlyActive = BackgroundAudioPlayer.isActive();
+            boolean audioOnlyActive = BackgroundAudioPlayer.isActive()
+                    || NativeAudioModeController.isNativeAudioOnlyActive();
             String currentMain = resolveCurrentMainChannel();
 
             TextView pipBtn = TwitchUi.createPrimaryButton(
@@ -191,6 +193,9 @@ public final class MultiStreamManager {
             if (BackgroundAudioPlayer.isActive()) {
                 BackgroundAudioPlayer.stop(true);
             }
+            if (NativeAudioModeController.isNativeAudioOnlyActive()) {
+                NativeAudioModeController.exitNativeAudioOnly(activity);
+            }
             if (activeDialog != null) {
                 MultiStreamDialog old = activeDialog;
                 activeDialog = null;
@@ -265,6 +270,9 @@ public final class MultiStreamManager {
 
             if (BackgroundAudioPlayer.isActive()) {
                 BackgroundAudioPlayer.stop(false);
+            }
+            if (NativeAudioModeController.isNativeAudioOnlyActive()) {
+                NativeAudioModeController.exitNativeAudioOnly(activity);
             }
             closePip();
 

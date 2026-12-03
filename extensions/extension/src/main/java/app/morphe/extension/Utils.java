@@ -22,6 +22,7 @@ import app.morphe.extension.channelpoints.ChannelPoints;
 import app.morphe.extension.channelpoints.PredictionBetter;
 import app.morphe.extension.multistream.MultiStreamManager;
 import app.morphe.extension.player.BackgroundAudioPlayer;
+import app.morphe.extension.player.NativeAudioModeController;
 import app.morphe.extension.player.NetworkQualityManager;
 import app.morphe.extension.settings.SettingsUi;
 import app.morphe.extension.settings.TwitchUi;
@@ -63,6 +64,7 @@ public final class Utils {
                     try { MultiStreamManager.onActivityResumed(activity); } catch (Throwable ignored) {}
                     try { NetworkQualityManager.onActivityResumed(); } catch (Throwable ignored) {}
                     try { BackgroundAudioPlayer.onActivityResumed(activity); } catch (Throwable ignored) {}
+                    try { NativeAudioModeController.onActivityResumed(activity); } catch (Throwable ignored) {}
                 }
                 @Override public void onActivityPaused(Activity activity) {
                     try { MultiStreamManager.onActivityPaused(activity); } catch (Throwable ignored) {}

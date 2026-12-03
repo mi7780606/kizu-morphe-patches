@@ -344,6 +344,7 @@ public final class NetworkQualityManager {
      */
     public static void onUserManualQualitySelected(String qualityName) {
         if (Boolean.TRUE.equals(INTERNAL_QUALITY_APPLY.get())) return;
+        if (NativeAudioModeController.isInternalModeSwitch()) return;
         manualOverrideActive = true;
         pendingStreamStartApply = false;
         lastManualSelectAtMs = SystemClock.uptimeMillis();
@@ -413,7 +414,9 @@ public final class NetworkQualityManager {
             MAIN.post(app.morphe.extension.ads.BlockAdsPatch::enforceNativeSuppressionNow);
             return;
         }
-        if (!isEnabled() || manualOverrideActive || manualAudioOnly || !pendingStreamStartApply) return;
+        if (!isEnabled() || manualOverrideActive || manualAudioOnly
+                || NativeAudioModeController.isNativeAudioOnlyActive()
+                || !pendingStreamStartApply) return;
         applyEventDrivenQuality(skaWrapper, ivsMediaPlayer, "READY");
     }
 
@@ -643,7 +646,9 @@ public final class NetworkQualityManager {
             try { BackgroundAudioPlayer.onNativeSkaPlaying(); } catch (Throwable ignored) {}
             ensureInitialized();
             // Fallback only if qualities were not yet populated at READY.
-            if (isEnabled() && !manualOverrideActive && !manualAudioOnly && pendingStreamStartApply) {
+            if (isEnabled() && !manualOverrideActive && !manualAudioOnly
+                    && !NativeAudioModeController.isNativeAudioOnlyActive()
+                    && pendingStreamStartApply) {
                 Object ivs = resolveActiveNativeIvs();
                 applyEventDrivenQuality(skaWrapper, ivs, "PLAYING");
             }
@@ -1158,7 +1163,7 @@ public final class NetworkQualityManager {
                 lastNativeIvsPlayer = new WeakReference<>(ivs);
             }
         }
-        if (ivs != null && !manualAudioOnly) {
+        if (ivs != null && !manualAudioOnly && !NativeAudioModeController.isNativeAudioOnlyActive()) {
             String state = readIvsState(ivs);
             if ("PLAYING".equals(state) || "READY".equals(state) || "BUFFERING".equals(state)) {
                 String res = applyQualityToNativeAndIvs(wrapper, ivs, preset);
@@ -1171,7 +1176,7 @@ public final class NetworkQualityManager {
         }
 
         Object rnView = lastRnPlayerView.get();
-        if (rnView != null && !manualAudioOnly) {
+        if (rnView != null && !manualAudioOnly && !NativeAudioModeController.isNativeAudioOnlyActive()) {
             try {
                 Method getPlayer = rnView.getClass().getMethod("getPlayer");
                 Object rnIvs = getPlayer.invoke(rnView);

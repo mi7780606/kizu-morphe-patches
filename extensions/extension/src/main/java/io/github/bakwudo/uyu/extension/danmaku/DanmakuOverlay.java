@@ -178,6 +178,7 @@ final class DanmakuOverlay {
             @Override public void onViewAttachedToWindow(View view) {
                 Setting.addChangeListener(settingsListener);
                 app.morphe.extension.player.BackgroundAudioPlayer.addStateListener(audioOnlyListener);
+                app.morphe.extension.player.NativeAudioModeController.addStateListener(audioOnlyListener);
                 attachControlsObserver();
                 syncAudioOnlyState();
                 update();
@@ -186,6 +187,7 @@ final class DanmakuOverlay {
                 active = false;
                 Setting.removeChangeListener(settingsListener);
                 app.morphe.extension.player.BackgroundAudioPlayer.removeStateListener(audioOnlyListener);
+                app.morphe.extension.player.NativeAudioModeController.removeStateListener(audioOnlyListener);
                 detachControlsObserver();
                 quickSettings.dismiss();
             }
@@ -193,6 +195,7 @@ final class DanmakuOverlay {
         if (danmaku.isAttachedToWindow()) {
             Setting.addChangeListener(settingsListener);
             app.morphe.extension.player.BackgroundAudioPlayer.addStateListener(audioOnlyListener);
+            app.morphe.extension.player.NativeAudioModeController.addStateListener(audioOnlyListener);
             attachControlsObserver();
             syncAudioOnlyState();
             active = isShown();
@@ -238,7 +241,8 @@ final class DanmakuOverlay {
     }
 
     private void syncAudioOnlyState() {
-        boolean audioOnly = app.morphe.extension.player.BackgroundAudioPlayer.isActive();
+        boolean audioOnly = app.morphe.extension.player.BackgroundAudioPlayer.isActive()
+                || app.morphe.extension.player.NativeAudioModeController.isNativeAudioOnlyActive();
         lastAudioOnlyActive = audioOnly;
         audioOnlyIcon.setActive(audioOnly);
         audioOnlyButton.setImageTintList(audioOnly ? audioOnlyActiveTint : defaultButtonTint);
@@ -337,7 +341,8 @@ final class DanmakuOverlay {
             float controlsAlpha = controlsShown ? resolveControlsAlpha(backButton) : 0f;
             boolean audioOnlyButtonEnabled = KizuSettings.AUDIO_ONLY_BUTTON.get();
             boolean multiButtonEnabled = KizuSettings.MULTI_STREAM_BUTTON.get();
-            boolean audioOnlyActive = app.morphe.extension.player.BackgroundAudioPlayer.isActive();
+            boolean audioOnlyActive = app.morphe.extension.player.BackgroundAudioPlayer.isActive()
+                    || app.morphe.extension.player.NativeAudioModeController.isNativeAudioOnlyActive();
             int anchorLeft = controlsShown ? computeAnchorLeft() : lastAnchorLeft;
             if (controlsShown != lastControlsShown
                     || controlsAlpha != lastControlsAlpha

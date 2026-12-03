@@ -65,7 +65,7 @@ public final class PipControlsBridge {
             if (ACTION_PIP_TO_AUDIO_ONLY.equals(action)) {
                 MAIN.post(() -> {
                     Activity act = resolvePipActivity();
-                    BackgroundAudioPlayer.startFromPip(act);
+                    NativeAudioModeController.enterNativeAudioOnlyFromPip(act);
                 });
             } else if (ACTION_PIP_BYPASS_TOGGLE_PLAY.equals(action)) {
                 MAIN.post(() -> {
@@ -255,6 +255,7 @@ public final class PipControlsBridge {
     }
 
     private static boolean hasLiveChannelForAudioOnly() {
+        if (NativeAudioModeController.canSwitchToNativeAudioOnly()) return true;
         String live = BlockAdsPatch.getCurrentLiveChannelLogin();
         if (live != null && !live.trim().isEmpty()) return true;
         String bypass = AdBypassOverlayPlayer.getActiveChannelLogin();

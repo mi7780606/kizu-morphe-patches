@@ -130,7 +130,9 @@ public final class BackgroundAudioPlayer {
      * Android PiP entry while Audio-Only mode or dedicated Mode B Multi-View is open.
      */
     public static boolean shouldSuppressSystemPip() {
-        return active || MultiStreamManager.isMultiViewActive();
+        return active
+                || MultiStreamManager.isMultiViewActive()
+                || NativeAudioModeController.isNativeAudioOnlyActive();
     }
 
     public static void syncSystemPipForMultiView(Activity activity, boolean multiViewOpen) {
@@ -318,18 +320,7 @@ public final class BackgroundAudioPlayer {
     // ---- Public Playback Lifecycle ----
 
     public static void toggle(View anchorView) {
-        Activity activity = anchorView != null
-                ? Utils.findActivity(anchorView.getContext())
-                : Utils.getCurrentActivity();
-        if (activity == null) activity = Utils.getCurrentActivity();
-        if (active) {
-            stop(true);
-            if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
-                TwitchUi.showSnackbar(activity, "映像再生に戻しました", null, 2000L);
-            }
-            return;
-        }
-        start(activity, anchorView);
+        NativeAudioModeController.toggleInPlayer(anchorView);
     }
 
     public static void start(Activity activity, View anchorView) {
@@ -337,21 +328,12 @@ public final class BackgroundAudioPlayer {
     }
 
     /**
-     * Switches directly from an active Android PiP window into PiP-free Background Audio-Only
-     * mode: starts the foreground audio service while the PiP window is still visible (satisfying
-     * Android 12–16 FGS rules), then moves the Twitch task to the back so the PiP window closes
-     * cleanly while the user remains on their current app / home screen.
+     * Switches directly from an active Android PiP window into Twitch's native Audio-Only mode
+     * ({@code AUDIO_AND_CHAT}) and closes the PiP window while keeping the stream page alive
+     * for seamless reopening.
      */
     public static void startFromPip(Activity pipActivity) {
-        Activity act = pipActivity != null ? pipActivity : hostActivityRef.get();
-        if (act == null) act = Utils.getCurrentActivity();
-        if (startInternal(act, null, true) && act != null && !act.isFinishing() && !act.isDestroyed()) {
-            try {
-                act.moveTaskToBack(true);
-            } catch (Throwable t) {
-                Log.w(TAG, "moveTaskToBack failed after PiP->Audio transition: " + t.getMessage());
-            }
-        }
+        NativeAudioModeController.enterNativeAudioOnlyFromPip(pipActivity);
     }
 
     private static boolean startInternal(Activity activity, View anchorView, boolean fromPip) {

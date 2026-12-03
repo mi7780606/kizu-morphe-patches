@@ -25,6 +25,7 @@ import org.w3c.dom.Element
 
 private const val OPTIONS_SUPPORT = "$EXTENSION_PACKAGE/appearance/PlayerOptionsMenuSupport;"
 private const val BG_AUDIO_PLAYER = "$EXTENSION_PACKAGE/player/BackgroundAudioPlayer;"
+private const val NATIVE_AUDIO_CTRL = "$EXTENSION_PACKAGE/player/NativeAudioModeController;"
 private const val PIP_CONTROLS_BRIDGE = "$EXTENSION_PACKAGE/player/PipControlsBridge;"
 private const val NET_QUALITY_MGR = "$EXTENSION_PACKAGE/player/NetworkQualityManager;"
 private const val BLOCK_ADS_PATCH = "$EXTENSION_PACKAGE/ads/BlockAdsPatch;"
@@ -100,6 +101,7 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
         hookRnPlayerAutoQuality()
         hookManualQualitySelection()
         hookNativeAudioFocusAndPortalPlayers()
+        hookNativeAudioModeControllers()
         hookTheatrePipController()
         hookPipRemoteActions()
         hookPictureInPictureCalls()
@@ -486,6 +488,110 @@ private fun BytecodePatchContext.hookPipRemoteActions() {
                 )
             }
         }
+    }
+}
+
+/**
+ * Hooks Twitch 31.3.1's native Audio-Only controllers so both the in-player Audio-Only button and
+ * the Android PiP "音声のみ" button switch directly into Twitch's official native Audio-Only mode
+ * (`Lxst.AUDIO_AND_CHAT` + `TwitchPlaybackService`) and reopen directly onto the listening stream.
+ *
+ * All register layouts verified against Twitch 31.3.1 `base.apk`:
+ * - `Lbtt;-><init>(Bundle, Lu280, Lolc, Lmn4, Lo57, Z)V`: regs=7, ins=7 (`p0=v0`, intact at RETURN_VOID)
+ * - `Lbtt;->e(Lxst;)V`: regs=7, ins=2 (`p0=v5, p1=v6`, intact at index 0)
+ * - `Lqs30;->S0()V`: regs=3, ins=1 (`p0=v2`, intact at index 0)
+ * - `Lqs30;->onDestroy()V`: regs=3, ins=1 (`p0=v2`, intact at index 0)
+ * - `Lypt;->S0()V`: regs=7, ins=1 (`p0=v6`, intact at index 0)
+ * - `VerticalTheatreFragment;->onViewCreated(View, Bundle)V`: regs=20, ins=3 (`p0=v17`, range at index 0)
+ * - `Ll7o;->x()Z`: regs=3, ins=1 (`v0` free at index 0)
+ */
+private fun BytecodePatchContext.hookNativeAudioModeControllers() {
+    classDefByOrNull("Lbtt;")?.let { bttDef ->
+        val mutableBtt = mutableClassDefBy(bttDef.type)
+
+        mutableBtt.methods.singleOrNull {
+            it.name == "<init>" && it.parameterTypes.size == 6 && it.returnType == "V"
+        }?.let { ctor ->
+            val retIndices = ctor.instructions.indices.filter {
+                ctor.instructions[it].opcode == Opcode.RETURN_VOID
+            }
+            retIndices.asReversed().forEach { retIdx ->
+                ctor.addInstructions(
+                    retIdx,
+                    "invoke-static { p0 }, $NATIVE_AUDIO_CTRL->registerModeController(Ljava/lang/Object;)V",
+                )
+            }
+        }
+
+        mutableBtt.methods.singleOrNull {
+            it.name == "e" &&
+                it.parameterTypes.size == 1 &&
+                it.parameterTypes[0].toString() == "Lxst;" &&
+                it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static { p0, p1 }, $NATIVE_AUDIO_CTRL->onModeChanged(Ljava/lang/Object;Ljava/lang/Object;)V",
+        )
+    }
+
+    classDefByOrNull("Lqs30;")?.let { qs30Def ->
+        val mutableQs30 = mutableClassDefBy(qs30Def.type)
+
+        mutableQs30.methods.singleOrNull {
+            it.name == "S0" && it.parameterTypes.isEmpty() && it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static { p0 }, $NATIVE_AUDIO_CTRL->registerTheatrePresenter(Ljava/lang/Object;)V",
+        )
+
+        mutableQs30.methods.singleOrNull {
+            it.name == "onDestroy" && it.parameterTypes.isEmpty() && it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static { p0 }, $NATIVE_AUDIO_CTRL->unregisterTheatrePresenter(Ljava/lang/Object;)V",
+        )
+    }
+
+    classDefByOrNull("Lypt;")?.let { yptDef ->
+        val mutableYpt = mutableClassDefBy(yptDef.type)
+        mutableYpt.methods.singleOrNull {
+            it.name == "S0" && it.parameterTypes.isEmpty() && it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static { p0 }, $NATIVE_AUDIO_CTRL->registerLegacyPresenter(Ljava/lang/Object;)V",
+        )
+    }
+
+    classDefByOrNull("Ltv/twitch/android/feature/theatre/vertical/VerticalTheatreFragment;")?.let { vtDef ->
+        val mutableVt = mutableClassDefBy(vtDef.type)
+        mutableVt.methods.singleOrNull {
+            it.name == "onViewCreated" &&
+                it.parameterTypes.size == 2 &&
+                it.parameterTypes[0].toString() == "Landroid/view/View;" &&
+                it.parameterTypes[1].toString() == "Landroid/os/Bundle;" &&
+                it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static/range { p0 .. p0 }, $NATIVE_AUDIO_CTRL->registerVerticalFragment(Ljava/lang/Object;)V",
+        )
+    }
+
+    classDefByOrNull("Ll7o;")?.let { l7oDef ->
+        val mutableL7o = mutableClassDefBy(l7oDef.type)
+        mutableL7o.methods.singleOrNull {
+            it.name == "x" && it.parameterTypes.isEmpty() && it.returnType == "Z"
+        }?.addInstructionsWithLabels(
+            0,
+            """
+            invoke-static {}, $NATIVE_AUDIO_CTRL->shouldForceNativeBackgroundAudio()Z
+            move-result v0
+            if-eqz v0, :kizu_l7o_orig
+            const/4 v0, 0x1
+            return v0
+            :kizu_l7o_orig
+            nop
+            """.trimIndent(),
+        )
     }
 }
 
