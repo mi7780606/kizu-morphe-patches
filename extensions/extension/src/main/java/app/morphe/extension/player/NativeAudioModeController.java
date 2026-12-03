@@ -20,6 +20,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import app.morphe.extension.Utils;
 import app.morphe.extension.ads.BlockAdsPatch;
@@ -40,12 +41,17 @@ import app.morphe.extension.settings.TwitchUi;
  */
 public final class NativeAudioModeController {
     private static final String TAG = "KizuNativeAudio";
+    private static final String VIEWER_LANDING_ACTIVITY_CLASS =
+            "tv.twitch.android.feature.viewer.landing.ViewerLandingActivity";
     private static final long BG_AUDIO_HANDOFF_GRACE_MS = 8_000L;
     private static final long PIP_MOVE_BACK_DELAY_MS = 180L;
+    private static final long VERTICAL_HANDOFF_POLL_MS = 40L;
+    private static final long VERTICAL_HANDOFF_MAX_WAIT_MS = 640L;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final CopyOnWriteArrayList<Runnable> STATE_LISTENERS = new CopyOnWriteArrayList<>();
     private static final ThreadLocal<Boolean> INTERNAL_MODE_SWITCH = new ThreadLocal<>();
+    private static final AtomicInteger PIP_HANDOFF_GEN = new AtomicInteger();
 
     private static volatile WeakReference<Object> lastModeControllerRef = new WeakReference<>(null);
     private static volatile WeakReference<Object> lastTheatrePresenterRef = new WeakReference<>(null);
@@ -54,7 +60,9 @@ public final class NativeAudioModeController {
 
     private static volatile String lastKnownModeName = "";
     private static volatile boolean lastActiveWasVertical;
+    private static volatile boolean lastSwitchNavigatedFromVertical;
     private static volatile long forceNativeBgAudioUntilMs;
+    private static volatile long pipToAudioHandoffUntilMs;
     private static volatile boolean pendingReopenListeningStream;
     private static volatile Object savedListeningPlayable;
     private static volatile String savedListeningChannelLogin;
@@ -109,19 +117,39 @@ public final class NativeAudioModeController {
         lastVerticalFragmentRef = new WeakReference<>(verticalFrag);
     }
 
-    /** Hooked at exit of {@code Lbtt;->e(Lxst;)V} so UI buttons stay synced with Twitch's own gear menu. */
+    /** Hooked at entry of {@code Lbtt;->e(Lxst;)V} so UI buttons stay synced with Twitch's own gear menu. */
     public static void onModeChanged(Object lbtt, Object xstMode) {
         if (lbtt != null) {
             lastModeControllerRef = new WeakReference<>(lbtt);
         }
         if (xstMode != null) {
-            lastKnownModeName = xstMode.toString();
-            if ("VIDEO_AND_CHAT".equals(lastKnownModeName)) {
-                forceNativeBgAudioUntilMs = 0L;
-                pendingReopenListeningStream = false;
+            String modeName = xstMode.toString();
+            lastKnownModeName = modeName;
+            if ("VIDEO_AND_CHAT".equals(modeName)) {
+                boolean allowClear = isInternalModeSwitch()
+                        || (SystemClock.uptimeMillis() >= pipToAudioHandoffUntilMs
+                                && Utils.isAppInForeground()
+                                && !isCurrentActivityInPip());
+                if (allowClear) {
+                    forceNativeBgAudioUntilMs = 0L;
+                    pipToAudioHandoffUntilMs = 0L;
+                    pendingReopenListeningStream = false;
+                }
             }
             notifyStateListeners();
         }
+    }
+
+    /**
+     * Hooked at entry of {@code Lrpx;->c1(Z)V} ({@code RxNativePipPresenter.onPictureInPictureModeChanged}):
+     * when exiting PiP ({@code isInPictureInPictureMode == false}), Twitch unconditionally emits
+     * {@code Lxst.VIDEO_AND_CHAT} to {@code Lbtt}, which otherwise overwrites {@code AUDIO_AND_CHAT}
+     * during our PiP -> Audio-Only handoff and clears our reopen guard right before
+     * {@code ViewerLandingActivity.onPictureInPictureModeChanged} finishes (leaving {@code Q2 = true}
+     * so the next {@code onStart()} immediately removes {@code TheatreModeFragment}).
+     */
+    public static boolean shouldSuppressPipExitVideoModeReset(boolean isInPictureInPictureMode) {
+        return !isInPictureInPictureMode && shouldKeepStreamOnReopen();
     }
 
     /**
@@ -151,7 +179,7 @@ public final class NativeAudioModeController {
     }
 
     /**
-     * Hooked at entry of {@code ViewerLandingActivity;->onStart()V}, strictly BEFORE Twitch reads
+     * Hooked at entry of {@code ViewerLandingActivity;->onStart()V} and immediately before Twitch reads
      * {@code ViewerLandingActivity.Q2} and calls {@code Lcal.b(cal, this, theatreFragment, 60)}
      * to remove {@code TheatreModeFragment}.
      */
@@ -163,9 +191,44 @@ public final class NativeAudioModeController {
     }
 
     private static boolean shouldKeepStreamOnReopen() {
+        long now = SystemClock.uptimeMillis();
         return pendingReopenListeningStream
                 || isNativeAudioOnlyActive()
-                || SystemClock.uptimeMillis() < forceNativeBgAudioUntilMs;
+                || now < forceNativeBgAudioUntilMs
+                || now < pipToAudioHandoffUntilMs;
+    }
+
+    private static boolean isCurrentActivityInPip() {
+        if (Build.VERSION.SDK_INT < 26) return false;
+        Activity act = Utils.getCurrentActivity();
+        if (act == null) return false;
+        try {
+            return act.isInPictureInPictureMode();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static boolean isViewerLandingActivity(Activity activity) {
+        if (activity == null) return false;
+        Class<?> cls = activity.getClass();
+        if (VIEWER_LANDING_ACTIVITY_CLASS.equals(cls.getName())) {
+            return true;
+        }
+        return hasField(cls, "Q2") && hasField(cls, "P2");
+    }
+
+    private static boolean hasField(Class<?> cls, String fieldName) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                c.getDeclaredField(fieldName);
+                return true;
+            } catch (NoSuchFieldException ignored) {
+            } catch (Throwable t) {
+                return false;
+            }
+        }
+        return false;
     }
 
     private static void clearLandingPipDismissFlags(Activity activity) {
@@ -260,7 +323,9 @@ public final class NativeAudioModeController {
 
     /** Exits Twitch's native Audio-Only mode back to video (used when opening Multi-View / Sub-PiP). */
     public static void exitNativeAudioOnly(Activity activity) {
+        PIP_HANDOFF_GEN.incrementAndGet();
         forceNativeBgAudioUntilMs = 0L;
+        pipToAudioHandoffUntilMs = 0L;
         pendingReopenListeningStream = false;
         if (isNativeAudioOnlyActive()) {
             switchToNativeVideoMode(activity);
@@ -284,19 +349,26 @@ public final class NativeAudioModeController {
         try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
 
         captureListeningStream();
-        forceNativeBgAudioUntilMs = SystemClock.uptimeMillis() + BG_AUDIO_HANDOFF_GRACE_MS;
+        final int handoffGen = PIP_HANDOFF_GEN.incrementAndGet();
+        final Object prevQs30 = resolveActiveTheatrePresenter();
+        long handoffUntil = SystemClock.uptimeMillis() + BG_AUDIO_HANDOFF_GRACE_MS;
+        forceNativeBgAudioUntilMs = handoffUntil;
+        pipToAudioHandoffUntilMs = handoffUntil;
         pendingReopenListeningStream = true;
 
         disableAutoPipImmediately(act);
 
         boolean switched = switchToNativeAudioOnlyMode(act, true);
+        boolean navigatedFromVertical = switched && lastSwitchNavigatedFromVertical;
         if (!switched) {
             // Fallback: switch IVS quality directly to audio_only so audio still continues.
             switched = NetworkQualityManager.toggleNativeAudioOnlyDirect(act);
         }
 
         if (!switched) {
+            PIP_HANDOFF_GEN.incrementAndGet();
             forceNativeBgAudioUntilMs = 0L;
+            pipToAudioHandoffUntilMs = 0L;
             pendingReopenListeningStream = false;
             try {
                 Toast.makeText(act.getApplicationContext(),
@@ -310,12 +382,35 @@ public final class NativeAudioModeController {
                     "音声のみモードに切り替えました", Toast.LENGTH_SHORT).show();
         } catch (Throwable ignored) {}
 
-        // Give Twitch's mode controller / Vertical->Classic navigation ~180ms to commit
+        // Give Twitch's mode controller / Vertical->Classic navigation time to commit
         // AUDIO_AND_CHAT while the Activity is still visible in PiP, then close PiP by moving
         // the task to the back (Activity stays alive on the stream page for seamless reopen).
-        final Activity targetAct = act;
+        if (navigatedFromVertical) {
+            long deadlineMs = SystemClock.uptimeMillis() + VERTICAL_HANDOFF_MAX_WAIT_MS;
+            schedulePipMoveTaskToBack(act, handoffGen, prevQs30, true, deadlineMs, VERTICAL_HANDOFF_POLL_MS);
+        } else {
+            schedulePipMoveTaskToBack(act, handoffGen, prevQs30, false, 0L, PIP_MOVE_BACK_DELAY_MS);
+        }
+    }
+
+    private static void schedulePipMoveTaskToBack(
+            Activity targetAct,
+            int handoffGen,
+            Object prevQs30,
+            boolean waitForNewTheatrePresenter,
+            long deadlineMs,
+            long delayMs) {
         MAIN.postDelayed(() -> {
+            if (PIP_HANDOFF_GEN.get() != handoffGen) return;
             if (targetAct.isFinishing() || targetAct.isDestroyed()) return;
+            if (waitForNewTheatrePresenter && SystemClock.uptimeMillis() < deadlineMs) {
+                Object curQs30 = resolveActiveTheatrePresenter();
+                if (curQs30 == null || curQs30 == prevQs30) {
+                    schedulePipMoveTaskToBack(
+                            targetAct, handoffGen, prevQs30, true, deadlineMs, VERTICAL_HANDOFF_POLL_MS);
+                    return;
+                }
+            }
             disableAutoPipImmediately(targetAct);
             prepareTheatrePresenterForBgAudioHandoff();
             try {
@@ -323,7 +418,7 @@ public final class NativeAudioModeController {
             } catch (Throwable t) {
                 Log.w(TAG, "moveTaskToBack failed after PiP->NativeAudio transition: " + t.getMessage());
             }
-        }, PIP_MOVE_BACK_DELAY_MS);
+        }, delayMs);
     }
 
     /**
@@ -345,11 +440,18 @@ public final class NativeAudioModeController {
      */
     public static void onActivityResumed(Activity activity) {
         if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        // Ignore transient launcher (LandingActivity, noHistory=true) or secondary activities so
+        // they never prematurely clear Q2/reopen guards before ViewerLandingActivity starts/resumes.
+        if (!isViewerLandingActivity(activity)) return;
         if (Build.VERSION.SDK_INT >= 26) {
             try {
                 if (activity.isInPictureInPictureMode()) return;
             } catch (Throwable ignored) {}
         }
+        // Cancel any in-flight delayed moveTaskToBack(true) runnable now that ViewerLandingActivity
+        // is actively resumed in full-screen foreground.
+        PIP_HANDOFF_GEN.incrementAndGet();
+        pipToAudioHandoffUntilMs = 0L;
         if (shouldKeepStreamOnReopen()) {
             clearLandingPipDismissFlags(activity);
         }
@@ -366,14 +468,21 @@ public final class NativeAudioModeController {
             if (qs30 != null) {
                 Object modeCtrl = readField(qs30, "B");
                 String curMode = modeCtrl != null ? readCurrentModeName(modeCtrl) : null;
-                // If Twitch collapsed TheatreModeFragment into a mini-player on PiP exit,
-                // restore full AUDIO_AND_CHAT and expand the stream page immediately.
-                if ("MINIMIZED_AUDIO_ONLY".equals(curMode)
-                        || "MINIMIZED".equals(curMode)
-                        || "PICTURE_IN_PICTURE".equals(curMode)) {
-                    invokeLbttSetMode(modeCtrl, "AUDIO_AND_CHAT");
+                // Ensure the reopened stream stays in expanded native AUDIO_AND_CHAT
+                // (never collapsed into a mini-player or reset back to VIDEO_AND_CHAT).
+                if (modeCtrl != null && !"AUDIO_AND_CHAT".equals(curMode)) {
+                    INTERNAL_MODE_SWITCH.set(Boolean.TRUE);
+                    try {
+                        invokeLbttSetMode(modeCtrl, "AUDIO_AND_CHAT");
+                        Object legacyYpt = resolveMatchingLegacyPresenter(modeCtrl);
+                        if (legacyYpt != null) {
+                            invokeLegacyModeSwitch(legacyYpt, "AUDIO_AND_CHAT", "audio_only");
+                        }
+                    } finally {
+                        INTERNAL_MODE_SWITCH.remove();
+                    }
                     invokeNoArg(qs30, "E2"); // expandPlayer()
-                } else if ("AUDIO_AND_CHAT".equals(curMode)) {
+                } else {
                     // Ensure expanded layout is visible even if drag state was minimized.
                     invokeNoArg(qs30, "E2");
                 }
@@ -389,7 +498,7 @@ public final class NativeAudioModeController {
                 try {
                     Intent reopen = new Intent(Intent.ACTION_VIEW,
                             Uri.parse("twitch://stream/" + savedLogin));
-                    reopen.setClass(activity, activity.getClass());
+                    reopen.setPackage(activity.getPackageName());
                     reopen.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                     activity.startActivity(reopen);
                 } catch (Throwable t) {
@@ -403,12 +512,14 @@ public final class NativeAudioModeController {
 
     private static boolean switchToNativeAudioOnlyMode(Activity activity, boolean fromPip) {
         INTERNAL_MODE_SWITCH.set(Boolean.TRUE);
+        lastSwitchNavigatedFromVertical = false;
         try {
             // If Vertical / Compose Theatre was most recently active and is currently attached,
             // prefer Twitch's native Vertical -> Classic AUDIO_AND_CHAT transition first.
             if (lastActiveWasVertical) {
                 Object verticalFrag = resolveActiveVerticalFragment();
                 if (verticalFrag != null && switchVerticalTheatreToNativeAudioOnly(verticalFrag, activity)) {
+                    lastSwitchNavigatedFromVertical = true;
                     lastKnownModeName = "AUDIO_AND_CHAT";
                     notifyStateListeners();
                     return true;
@@ -434,6 +545,7 @@ public final class NativeAudioModeController {
             // 2. Vertical / Compose Theatre fallback
             Object verticalFrag = resolveActiveVerticalFragment();
             if (verticalFrag != null && switchVerticalTheatreToNativeAudioOnly(verticalFrag, activity)) {
+                lastSwitchNavigatedFromVertical = true;
                 lastKnownModeName = "AUDIO_AND_CHAT";
                 notifyStateListeners();
                 return true;
@@ -448,7 +560,9 @@ public final class NativeAudioModeController {
     private static boolean switchToNativeVideoMode(Activity activity) {
         INTERNAL_MODE_SWITCH.set(Boolean.TRUE);
         try {
+            PIP_HANDOFF_GEN.incrementAndGet();
             forceNativeBgAudioUntilMs = 0L;
+            pipToAudioHandoffUntilMs = 0L;
             pendingReopenListeningStream = false;
 
             Object modeCtrl = resolveActiveModeController();

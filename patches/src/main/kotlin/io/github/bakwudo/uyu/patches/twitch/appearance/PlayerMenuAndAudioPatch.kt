@@ -594,21 +594,61 @@ private fun BytecodePatchContext.hookNativeAudioModeControllers() {
         )
     }
 
+    // Verified Twitch 31.3.1 `Lrpx;->c1(Z)V` (`RxNativePipPresenter.onPictureInPictureModeChanged`):
+    // On PiP exit (`p1 == 0`), Twitch unconditionally emits `Lxst.VIDEO_AND_CHAT` to `Lbtt`,
+    // overwriting `AUDIO_AND_CHAT` during our PiP -> Audio-Only handoff and resetting our reopen guard
+    // before `ViewerLandingActivity.onPictureInPictureModeChanged` finishes (leaving `Q2 = true`).
+    // - Lrpx;->c1(Z)V: regs=4, ins=2, outs=2 (`p0=v2`, `p1=v3`, `v0` free at entry)
+    classDefByOrNull("Lrpx;")?.let { rpxDef ->
+        val mutableRpx = mutableClassDefBy(rpxDef.type)
+        mutableRpx.methods.singleOrNull {
+            it.name == "c1" &&
+                it.parameterTypes.size == 1 &&
+                it.parameterTypes[0].toString() == "Z" &&
+                it.returnType == "V"
+        }?.addInstructionsWithLabels(
+            0,
+            """
+            invoke-static { p1 }, $NATIVE_AUDIO_CTRL->shouldSuppressPipExitVideoModeReset(Z)Z
+            move-result v0
+            if-eqz v0, :kizu_rpx_orig
+            return-void
+            :kizu_rpx_orig
+            nop
+            """.trimIndent(),
+        )
+    }
+
     // Verified Twitch 31.3.1 `ViewerLandingActivity`:
     // When PiP closes via moveTaskToBack(true), onStop() sets P2=true before
     // onPictureInPictureModeChanged(false) runs, causing Twitch to set Q2=true and remove
     // TheatreModeFragment inside onStart(). Hook both to clear Q2/P2 when keeping the stream open.
-    // - onStart()V: regs=13, ins=1 (p0=v12, intact at index 0)
-    // - onPictureInPictureModeChanged(Z, Configuration)V: regs=7, ins=3 (p0=v4, p1=v5, intact at RETURN_VOID)
+    // - onStart()V: regs=13, ins=1 (`p0=v12`, intact at index 0 and at `iget-boolean ..., Q2:Z`)
+    // - onPictureInPictureModeChanged(Z, Configuration)V: regs=7, ins=3 (`p0=v4`, `p1=v5`, intact at RETURN_VOID)
     classDefByOrNull("Ltv/twitch/android/feature/viewer/landing/ViewerLandingActivity;")?.let { vlaDef ->
         val mutableVla = mutableClassDefBy(vlaDef.type)
 
         mutableVla.methods.singleOrNull {
             it.name == "onStart" && it.parameterTypes.isEmpty() && it.returnType == "V"
-        }?.addInstructions(
-            0,
-            "invoke-static { p0 }, $NATIVE_AUDIO_CTRL->onLandingActivityStart(Landroid/app/Activity;)V",
-        )
+        }?.let { onStart ->
+            val q2ReadIdx = onStart.instructions.indexOfFirst { insn ->
+                if (insn.opcode != Opcode.IGET_BOOLEAN) return@indexOfFirst false
+                val ref = (insn as? ReferenceInstruction)?.reference as? FieldReference ?: return@indexOfFirst false
+                ref.definingClass == "Ltv/twitch/android/feature/viewer/landing/ViewerLandingActivity;" &&
+                    ref.name == "Q2" &&
+                    ref.type == "Z"
+            }
+            if (q2ReadIdx >= 0) {
+                onStart.addInstructionsAtControlFlowLabel(
+                    q2ReadIdx,
+                    "invoke-static { p0 }, $NATIVE_AUDIO_CTRL->onLandingActivityStart(Landroid/app/Activity;)V",
+                )
+            }
+            onStart.addInstructions(
+                0,
+                "invoke-static { p0 }, $NATIVE_AUDIO_CTRL->onLandingActivityStart(Landroid/app/Activity;)V",
+            )
+        }
 
         mutableVla.methods.singleOrNull {
             it.name == "onPictureInPictureModeChanged" &&
@@ -621,7 +661,7 @@ private fun BytecodePatchContext.hookNativeAudioModeControllers() {
                 pipChanged.instructions[it].opcode == Opcode.RETURN_VOID
             }
             retIndices.asReversed().forEach { retIdx ->
-                pipChanged.addInstructions(
+                pipChanged.addInstructionsAtControlFlowLabel(
                     retIdx,
                     "invoke-static { p0, p1 }, $NATIVE_AUDIO_CTRL->onLandingPipModeChanged(Landroid/app/Activity;Z)V",
                 )
