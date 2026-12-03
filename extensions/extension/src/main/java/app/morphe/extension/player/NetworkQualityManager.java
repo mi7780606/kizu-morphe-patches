@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -39,7 +40,8 @@ public final class NetworkQualityManager {
     private static final String IVS_PKG = "com.amazonaws.ivs.player.";
     private static final long NETWORK_DEBOUNCE_MS = 400L;
     private static final long MANUAL_RELOAD_WINDOW_MS = 2500L;
-    private static final long RN_STARTUP_GUARD_MS = 800L;
+    private static final long RN_STARTUP_GUARD_MS = 2500L;
+    private static final long PENDING_QUALITY_EXPECTATION_MS = 3500L;
 
     public static final String[] PRESET_VALUES = {
             "auto",
@@ -78,6 +80,14 @@ public final class NetworkQualityManager {
     private static final ConcurrentHashMap<Class<?>, Field> IVS_FIELD_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Method> WRAPPER_QUALITY_METHOD_CACHE = new ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> INTERNAL_QUALITY_APPLY = new ThreadLocal<>();
+    private static final Object EXPECTATION_LOCK = new Object();
+    private static final WeakHashMap<Object, PendingQualityExpectation> PENDING_EXPECTATIONS = new WeakHashMap<>();
+    private static final WeakHashMap<Object, String> LAST_COMPOSE_INCOMING_QUALITY = new WeakHashMap<>();
+    private static volatile Field cachedCoreListenerSkaField;
+    private static volatile Field cachedLj0aSelectedField;
+    private static volatile Field cachedLj0aModeField;
+    private static volatile Field cachedMq70PlayerHolderField;
+    private static volatile Field cachedI150SkaField;
 
     private static volatile boolean initialized;
     private static volatile NetworkType lastDispatchedNetwork;
@@ -89,12 +99,15 @@ public final class NetworkQualityManager {
     private static volatile String lastLoadedStreamKey;
     private static volatile String lastRnLoadedUrl;
     private static volatile boolean pendingStreamStartApply;
+    private static volatile boolean pendingDesiredReapply;
     private static volatile boolean pendingRnStreamStartApply;
     private static volatile long lastRnAutoAppliedAtMs;
     private static volatile boolean rnStartupGuardConsumed;
     private static volatile String lastPortalAppliedKey;
     private static volatile boolean manualOverrideActive;
     private static volatile long lastManualSelectAtMs;
+    private static volatile String desiredQuality;
+    private static volatile long lastInternalApplyAtMs;
     private static volatile boolean manualAudioOnly;
     private static volatile boolean cachedAudioOnlyActive;
     private static volatile String savedQualityBeforeAudioOnly;
@@ -321,13 +334,46 @@ public final class NetworkQualityManager {
     /** Called when user updates auto-network quality toggle or Wi-Fi/Mobile presets in settings. */
     public static void onSettingsChanged() {
         ensureInitialized();
-        if (!isEnabled()) return;
-        MAIN.post(() -> {
-            manualOverrideActive = false;
-            NetworkType type = currentNetworkType();
-            lastDispatchedNetwork = type;
-            applyToAllActivePlayers(type, presetFor(type), false);
-        });
+    }
+
+    private static void armPlayerOpenTrigger() {
+        manualOverrideActive = false;
+        manualAudioOnly = false;
+        updateCachedAudioOnly(false);
+        desiredQuality = null;
+        pendingStreamStartApply = true;
+        pendingDesiredReapply = false;
+        lastDispatchedNetwork = currentNetworkType();
+    }
+
+    /** Called when Theatre player closes so the next open is treated as a fresh stream start. */
+    public static void onPlayerClosed() {
+        if (NativeAudioModeController.isInternalModeSwitch()) return;
+        lastLoadedStreamKey = null;
+        lastRnLoadedUrl = null;
+        manualOverrideActive = false;
+        manualAudioOnly = false;
+        updateCachedAudioOnly(false);
+        desiredQuality = null;
+        pendingStreamStartApply = false;
+        pendingDesiredReapply = false;
+        pendingRnStreamStartApply = false;
+        synchronized (EXPECTATION_LOCK) {
+            PENDING_EXPECTATIONS.clear();
+        }
+    }
+
+    private static void onTriggerApplied(String name) {
+        if (name == null || name.isEmpty()) return;
+        desiredQuality = name;
+        lastInternalApplyAtMs = SystemClock.uptimeMillis();
+        MAIN.post(() -> syncTwitchQualityLabel(name));
+    }
+
+    private static String rnStreamKey(String url) {
+        if (url == null || url.isEmpty()) return null;
+        int q = url.indexOf('?');
+        return q >= 0 ? url.substring(0, q) : url;
     }
 
     /** Registers Twitch's native player controller ({@code Lsl2;}) so its quality label ({@code Lsl2.v}) stays synced. */
@@ -348,12 +394,22 @@ public final class NetworkQualityManager {
         manualOverrideActive = true;
         pendingStreamStartApply = false;
         lastManualSelectAtMs = SystemClock.uptimeMillis();
+        Object activeIvs = resolveActiveNativeIvs();
         if (qualityName != null) {
-            String lower = qualityName.trim().toLowerCase(Locale.ROOT);
+            String trimmed = qualityName.trim();
+            String lower = trimmed.toLowerCase(Locale.ROOT);
             boolean isAudio = lower.contains("audio");
             manualAudioOnly = isAudio;
             updateCachedAudioOnly(isAudio);
-            syncTwitchQualityLabel(qualityName);
+            if (!trimmed.isEmpty()) {
+                desiredQuality = "auto".equalsIgnoreCase(trimmed) ? "auto" : trimmed;
+            }
+            if (activeIvs != null && !trimmed.isEmpty()) {
+                recordPendingExpectation(activeIvs, "auto".equalsIgnoreCase(trimmed) ? "auto" : trimmed, "auto".equalsIgnoreCase(trimmed));
+            }
+            syncTwitchQualityLabel(trimmed);
+        } else if (activeIvs != null) {
+            clearPendingExpectation(activeIvs);
         }
         Log.i(TAG, "User manually selected quality=" + qualityName + "; preserving until next stream or network switch");
     }
@@ -361,7 +417,7 @@ public final class NetworkQualityManager {
     /**
      * Trigger 1 (pre-playback): direct verified hook from {@code Lska;->c0(Lvgs;Lsvt;)V}.
      * Arms a single auto-quality apply before playback starts for genuinely new streams, while
-     * preserving manual quality selections when Twitch reloads the same stream for a manual switch.
+     * preserving manual quality selections and {@code desiredQuality} across same-stream reloads.
      */
     public static void onSkaStreamLoad(Object skaWrapper, Object ivsMediaPlayer, Object svtMetadata) {
         ensureInitialized();
@@ -375,21 +431,23 @@ public final class NetworkQualityManager {
         try { app.morphe.extension.ads.BlockAdsPatch.onSkaMetadataLoaded(skaWrapper, ivsMediaPlayer, svtMetadata); } catch (Throwable ignored) {}
 
         String streamKey = buildStreamKey(svtMetadata);
-        boolean sameStream = streamKey != null && streamKey.equals(lastLoadedStreamKey);
-        boolean isManualReload = manualOverrideActive
-                && (sameStream || (SystemClock.uptimeMillis() - lastManualSelectAtMs) < MANUAL_RELOAD_WINDOW_MS);
-        if (isManualReload) {
-            // Preserve the user's manual quality selection across Twitch's same-stream reload.
+        long now = SystemClock.uptimeMillis();
+        boolean sameSession = streamKey != null && streamKey.equals(lastLoadedStreamKey);
+        boolean recentManual = (now - lastManualSelectAtMs) < MANUAL_RELOAD_WINDOW_MS;
+        boolean isSameStreamReload = (sameSession || (streamKey == null && recentManual))
+                && (manualOverrideActive || desiredQuality != null);
+        if (isSameStreamReload) {
+            // Preserve the user's manual selection / desiredQuality across Twitch's same-stream reload.
             pendingStreamStartApply = false;
+            pendingDesiredReapply = desiredQuality != null && !manualAudioOnly;
             return;
         }
 
         lastLoadedStreamKey = streamKey;
-        manualOverrideActive = false;
-        manualAudioOnly = false;
-        updateCachedAudioOnly(false);
-        pendingStreamStartApply = true;
-        lastDispatchedNetwork = currentNetworkType();
+        if (ivsMediaPlayer != null) {
+            clearPendingExpectation(ivsMediaPlayer);
+        }
+        armPlayerOpenTrigger();
     }
 
     /** Backwards-compatible overload. */
@@ -414,17 +472,21 @@ public final class NetworkQualityManager {
             MAIN.post(app.morphe.extension.ads.BlockAdsPatch::enforceNativeSuppressionNow);
             return;
         }
-        if (!isEnabled() || manualOverrideActive || manualAudioOnly
-                || NativeAudioModeController.isNativeAudioOnlyActive()
-                || !pendingStreamStartApply) return;
-        applyEventDrivenQuality(skaWrapper, ivsMediaPlayer, "READY");
+        if (!isEnabled() || NativeAudioModeController.isNativeAudioOnlyActive()) return;
+        if (!manualOverrideActive && !manualAudioOnly && pendingStreamStartApply) {
+            applyEventDrivenQuality(skaWrapper, ivsMediaPlayer, "READY");
+        } else if (pendingDesiredReapply && desiredQuality != null && !manualAudioOnly) {
+            if (maintainDesiredQuality(skaWrapper, ivsMediaPlayer, "READY")) {
+                pendingDesiredReapply = false;
+            }
+        }
     }
 
     /**
      * Intercepts Vertical / Compose Theatre's automatic quality restoration calls in
-     * {@code Lmq70;-><init>} and {@code Lcq70;->emit(Lurt)}. Without this interception,
-     * {@code Lcq70} runs asynchronously right after {@code onSkaReady} and overwrites the
-     * mobile/Wi-Fi quality preset with Twitch's saved {@code Lv280} preference (e.g. "auto"/1080p).
+     * {@code Lmq70;-><init>} and {@code Lcq70;->emit(Lurt)}. Never allows Twitch's saved {@code Lv280}
+     * quality to overwrite {@code desiredQuality} or manual selections; only triggers preset apply
+     * when {@code pendingStreamStartApply} is armed.
      */
     public static void interceptLmq70AutoQuality(Object skaWrapper, String twitchSavedQuality, boolean force) {
         ensureInitialized();
@@ -438,22 +500,22 @@ public final class NetworkQualityManager {
                 lastNativeIvsPlayer = new WeakReference<>(ivs);
             }
         }
-        if (!isEnabled() || manualOverrideActive || manualAudioOnly) {
+        if (!isEnabled() || NativeAudioModeController.isNativeAudioOnlyActive()) {
             invokeWrapperQualitySetter(skaWrapper, twitchSavedQuality, force);
             return;
         }
         clearSkaPendingQuality(skaWrapper);
-        if (ivs != null) {
-            NetworkType net = currentNetworkType();
-            lastDispatchedNetwork = net;
-            String preset = presetFor(net);
-            String applied = applyQualityToNativeAndIvs(skaWrapper, ivs, preset);
-            if (applied != null) {
-                pendingStreamStartApply = false;
-                Log.i(TAG, "Blocked Lmq70/Lcq70 saved-quality overwrite (" + twitchSavedQuality
-                        + "); kept " + applied + " (preset=" + preset + ", network=" + net + ")");
-                return;
+        if (desiredQuality != null) {
+            if (ivs != null && !manualAudioOnly) {
+                maintainDesiredQuality(skaWrapper, ivs, "LMQ70");
             }
+            Log.i(TAG, "Blocked Lmq70/Lcq70 saved-quality overwrite (" + twitchSavedQuality
+                    + "); preserved desiredQuality=" + desiredQuality);
+            return;
+        }
+        if (pendingStreamStartApply && ivs != null && !manualAudioOnly) {
+            applyEventDrivenQuality(skaWrapper, ivs, "LMQ70");
+            return;
         }
         pendingStreamStartApply = true;
     }
@@ -474,23 +536,28 @@ public final class NetworkQualityManager {
      */
     public static void onRnPlayerLoad(Object rnPlayerView, String url) {
         ensureInitialized();
+        Object prevView = lastRnPlayerView.get();
         if (rnPlayerView != null) {
             lastRnPlayerView = new WeakReference<>(rnPlayerView);
         }
-        boolean sameUrl = url != null && !url.isEmpty() && url.equals(lastRnLoadedUrl);
-        boolean isManualReload = manualOverrideActive
-                && (sameUrl || (SystemClock.uptimeMillis() - lastManualSelectAtMs) < MANUAL_RELOAD_WINDOW_MS);
-        if (isManualReload) {
+        String key = rnStreamKey(url);
+        boolean sameViewSameStream = rnPlayerView != null
+                && rnPlayerView == prevView
+                && key != null
+                && key.equals(lastRnLoadedUrl);
+        boolean recentManual = (SystemClock.uptimeMillis() - lastManualSelectAtMs) < MANUAL_RELOAD_WINDOW_MS;
+        boolean sameStreamReload = (sameViewSameStream || (key == null && recentManual))
+                && (manualOverrideActive || desiredQuality != null);
+        if (sameStreamReload) {
             pendingRnStreamStartApply = false;
             return;
         }
-        lastRnLoadedUrl = url;
-        manualOverrideActive = false;
-        manualAudioOnly = false;
-        updateCachedAudioOnly(false);
+        lastRnLoadedUrl = key;
+        armPlayerOpenTrigger();
+        pendingStreamStartApply = false;
         pendingRnStreamStartApply = true;
+        lastRnAutoAppliedAtMs = 0L;
         rnStartupGuardConsumed = false;
-        lastDispatchedNetwork = currentNetworkType();
     }
 
     /**
@@ -502,17 +569,23 @@ public final class NetworkQualityManager {
         if (rnPlayerView != null) {
             lastRnPlayerView = new WeakReference<>(rnPlayerView);
         }
-        if (!isEnabled() || manualOverrideActive || manualAudioOnly || !pendingRnStreamStartApply) return;
-        NetworkType net = currentNetworkType();
-        lastDispatchedNetwork = net;
-        String preset = presetFor(net);
-        String applied = applyQualityToRnPlayerView(rnPlayerView, ivsPlayer, preset);
-        if (applied != null) {
-            pendingRnStreamStartApply = false;
-            lastRnAutoAppliedAtMs = SystemClock.uptimeMillis();
-            rnStartupGuardConsumed = false;
-            Log.i(TAG, "Applied RN stream quality (READY): " + applied
-                    + " (preset=" + preset + ", network=" + net + ")");
+        if (!isEnabled() || NativeAudioModeController.isNativeAudioOnlyActive()) return;
+        if (!manualOverrideActive && !manualAudioOnly && pendingRnStreamStartApply) {
+            NetworkType net = currentNetworkType();
+            lastDispatchedNetwork = net;
+            String preset = presetFor(net);
+            String applied = applyQualityToRnPlayerView(rnPlayerView, ivsPlayer, preset);
+            if (applied != null) {
+                pendingRnStreamStartApply = false;
+                lastRnAutoAppliedAtMs = SystemClock.uptimeMillis();
+                rnStartupGuardConsumed = false;
+                boolean isAuto = "auto".equals(normalizePreset(preset)) || "Auto".equalsIgnoreCase(applied);
+                onTriggerApplied(isAuto ? "auto" : applied);
+                Log.i(TAG, "Applied RN stream quality (READY): " + applied
+                        + " (preset=" + preset + ", network=" + net + ")");
+            }
+        } else if (desiredQuality != null && !manualAudioOnly) {
+            applyQualityToRnPlayerView(rnPlayerView, ivsPlayer, desiredQuality);
         }
     }
 
@@ -530,11 +603,217 @@ public final class NetworkQualityManager {
         if (isEnabled() && !manualOverrideActive && !rnStartupGuardConsumed
                 && (SystemClock.uptimeMillis() - lastRnAutoAppliedAtMs) < RN_STARTUP_GUARD_MS) {
             rnStartupGuardConsumed = true;
-            Log.i(TAG, "Suppressed RN JS startup quality restore (" + qualityName + ")");
+            Log.i(TAG, "Suppressed RN JS startup quality restore (" + qualityName + "); re-syncing live quality to JS");
+            if (rnPlayerView != null) {
+                MAIN.post(() -> forceEmitRnQualities(rnPlayerView));
+                MAIN.postDelayed(() -> forceEmitRnQualities(rnPlayerView), 350L);
+            }
             return false;
         }
         onUserManualQualitySelected(qualityName);
         return true;
+    }
+
+    /**
+     * Filters {@code TwitchRNTheatreInitialPropsBuilder.build(...)}'s {@code defaultVideoQuality}
+     * value read from {@code Lv280} so RN JS does not initialize its quality label or trigger a
+     * stale fixed-quality restore before Kizu applies the current Wi-Fi / Mobile preset.
+     */
+    public static String resolveRnInitialQuality(String twitchSavedQuality) {
+        ensureInitialized();
+        if (!isEnabled()) return twitchSavedQuality != null ? twitchSavedQuality : "auto";
+        return "auto";
+    }
+
+    /**
+     * Hooked from {@code TwitchIVSPlayerView.handleQualityChanged$lambda$0(TwitchIVSPlayerView)}
+     * right before {@code playerController.emitQualities()}. Updates pending expectation state and
+     * clears {@code lastEmittedQualitiesKey} when needed so RN JS always receives the final quality.
+     */
+    public static void onRnQualityChanged(Object rnPlayerView) {
+        if (rnPlayerView == null) return;
+        lastRnPlayerView = new WeakReference<>(rnPlayerView);
+        try {
+            Method getPlayer = rnPlayerView.getClass().getMethod("getPlayer");
+            Object ivs = getPlayer.invoke(rnPlayerView);
+            if (ivs != null) {
+                reconcilePendingExpectation(ivs);
+                resetRnLastEmittedQualitiesKey(rnPlayerView);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Hooked from {@code Ltv/twitch/android/shared/player/core/a;->onQualityChanged(Quality)V}
+     * (Twitch 31.3.1's IVS {@code Player.Listener}, which is a no-op upstream). Keeps
+     * {@code Lsl2.v} and pending async quality expectations synchronized the instant IVS settles.
+     */
+    public static void onCorePlayerListenerQualityChanged(Object coreListener, Object ivsQuality) {
+        if (coreListener == null) return;
+        try {
+            Object ska = readCoreListenerSka(coreListener);
+            if (ska == null) return;
+            lastNativeWrapper = new WeakReference<>(ska);
+            Object ivs = readIvsField(ska);
+            if (ivs != null) {
+                lastNativeIvsPlayer = new WeakReference<>(ivs);
+                reconcilePendingExpectation(ivs);
+            }
+            String liveKey = resolveEffectiveQualityKey(ska, null);
+            if (liveKey != null && !liveKey.isEmpty()) {
+                syncTwitchQualityLabel(liveKey);
+            }
+            if (ivsQuality != null) {
+                updateCachedAudioOnly(isAudioOnlyQualityObject(ivsQuality));
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Unified Single-Source-of-Truth quality key resolver for Twitch's native UIs:
+     * returns {@code "auto"} in Auto mode, or the exact IVS {@code Quality.getName()} (e.g.
+     * {@code "720p60"}, {@code "480p"}, {@code "1080p60 (source)"}). Absorbs brief async lag
+     * immediately after {@code MediaPlayer.setQuality()} via {@link PendingQualityExpectation}.
+     */
+    public static String resolveEffectiveQualityKey(Object skaOrIvs, String fallback) {
+        Object ivs = extractIvsFromCandidate(skaOrIvs);
+        if (ivs != null) {
+            PendingQualityExpectation pending = getActivePendingExpectation(ivs);
+            Boolean autoMode = isAutoQualityEnabled(ivs);
+            Object cur = readCurrentQuality(ivs);
+            String liveName = cur == null ? "" : safeTrim(invokeString(cur, "getName"));
+
+            if (pending != null) {
+                if (pending.matchesLive(autoMode, liveName)) {
+                    clearPendingExpectation(ivs);
+                } else {
+                    return pending.targetIsAuto ? "auto" : pending.targetName;
+                }
+            }
+
+            if (Boolean.TRUE.equals(autoMode)) {
+                return "auto";
+            }
+            if (!liveName.isEmpty()) {
+                return liveName;
+            }
+        }
+        return fallback;
+    }
+
+    /**
+     * Unified VideoStats {@code Quality} display label resolver ({@code "480p"} or
+     * {@code "720p60 (Auto)"}), accounting for both live IVS rendition and short async switch lag.
+     */
+    public static String resolveEffectiveQualityDisplayLabel(Object skaOrIvs, String fallback) {
+        Object ivs = extractIvsFromCandidate(skaOrIvs);
+        if (ivs != null) {
+            PendingQualityExpectation pending = getActivePendingExpectation(ivs);
+            Boolean autoMode = isAutoQualityEnabled(ivs);
+            Object cur = readCurrentQuality(ivs);
+            String liveName = cur == null ? "" : safeTrim(invokeString(cur, "getName"));
+
+            if (pending != null) {
+                if (pending.matchesLive(autoMode, liveName)) {
+                    clearPendingExpectation(ivs);
+                } else if (!pending.targetIsAuto && !pending.targetName.isEmpty()) {
+                    return pending.targetName;
+                } else if (pending.targetIsAuto) {
+                    return !liveName.isEmpty() && !"auto".equalsIgnoreCase(liveName)
+                            ? liveName + " (Auto)"
+                            : "Auto";
+                }
+            }
+
+            if (!liveName.isEmpty()) {
+                if (Boolean.TRUE.equals(autoMode) && !"auto".equalsIgnoreCase(liveName)) {
+                    return liveName + " (Auto)";
+                }
+                return liveName;
+            }
+            if (Boolean.TRUE.equals(autoMode)) {
+                return "Auto";
+            }
+        }
+        return fallback != null ? fallback : "";
+    }
+
+    /**
+     * Hooked from {@code Lj0a;->f()Ljava/lang/String;} (Classic Live & VOD Theatre options menu
+     * model read by {@code Las10;->D2} -> {@code Lgt10;->B}). Classic Live originally populates
+     * {@code Lj0a.i} from {@code Lpot} ({@code Lv280} saved pref) instead of live IVS quality;
+     * this resolves the exact matching option key in {@code Lj0a.g()} so the gear menu checkmark
+     * and manual-change diff detection ({@code Lgr10}) always match live playback.
+     */
+    public static String resolveClassicLiveQualityKey(Object lj0a) {
+        if (lj0a == null) return null;
+        String original = readLj0aOriginalSelected(lj0a);
+        try {
+            Object mode = readLj0aMode(lj0a);
+            if (mode != null) {
+                String modeName = mode.toString();
+                if ("CHROMECAST".equals(modeName) || "CHAT_ONLY".equals(modeName) || "AUDIO_AND_CHAT".equals(modeName)) {
+                    return original;
+                }
+            }
+            Object ivs = resolveActiveNativeIvs();
+            if (ivs == null) return original;
+            String state = readIvsState(ivs);
+            if ("IDLE".equals(state) || "ENDED".equals(state)) {
+                return original;
+            }
+            String fallbackKey = (desiredQuality != null && !desiredQuality.isEmpty()) ? desiredQuality : original;
+            String effective = resolveEffectiveQualityKey(ivs, fallbackKey);
+            if (effective == null || effective.isEmpty()) return original;
+            String matched = matchQualityKeyInLj0aOptions(lj0a, effective);
+            return matched != null ? matched : effective;
+        } catch (Throwable ignored) {
+            return original;
+        }
+    }
+
+    /**
+     * Hooked from {@code Lmq70;->c2()Ljava/lang/String;} (Vertical / Compose Theatre options sheet).
+     * Returns the unified effective quality key so async IVS switch lag never shows a stale checkmark.
+     */
+    public static String resolveVerticalQualityKey(Object mq70) {
+        if (mq70 == null) return null;
+        try {
+            Object ska = readMq70Ska(mq70);
+            if (ska == null) return null;
+            lastNativeWrapper = new WeakReference<>(ska);
+            Object ivs = readIvsField(ska);
+            if (ivs != null) {
+                lastNativeIvsPlayer = new WeakReference<>(ivs);
+            }
+            return resolveEffectiveQualityKey(ska, desiredQuality);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Hooked inside Compose {@code Lpp60;->l(List, String, Function1, Lux9, I)} right after
+     * retrieving its unkeyed {@code remember { mutableStateOf(selectedQuality) }} ({@code Lwoq}).
+     * Only updates {@code Lwoq} when the incoming {@code selectedQuality} parameter itself changes
+     * (e.g. Wi-Fi <-> Mobile switch while open or delayed recomposition), never clobbering a
+     * local user tap inside the sheet.
+     */
+    public static void syncComposeQualityState(Object mutableState, String incomingSelected) {
+        if (mutableState == null || incomingSelected == null || incomingSelected.isEmpty()) return;
+        String prev;
+        synchronized (LAST_COMPOSE_INCOMING_QUALITY) {
+            prev = LAST_COMPOSE_INCOMING_QUALITY.get(mutableState);
+            if (incomingSelected.equals(prev)) {
+                return;
+            }
+            LAST_COMPOSE_INCOMING_QUALITY.put(mutableState, incomingSelected);
+        }
+        if (prev == null) return;
+        try {
+            Method setVal = mutableState.getClass().getMethod("setValue", Object.class);
+            setVal.invoke(mutableState, incomingSelected);
+        } catch (Throwable ignored) {}
     }
 
     /**
@@ -598,19 +877,8 @@ public final class NetworkQualityManager {
         try {
             applied = applyQualityInternal(null, ivs, preset, 0);
             if (applied != null && rnPlayerView != null) {
-                try {
-                    Field ctrlField = rnPlayerView.getClass().getDeclaredField("playerController");
-                    ctrlField.setAccessible(true);
-                    Object ctrl = ctrlField.get(rnPlayerView);
-                    if (ctrl != null) {
-                        Method emit = ctrl.getClass().getMethod("emitQualities");
-                        emit.invoke(ctrl);
-                        try {
-                            Method emitStats = ctrl.getClass().getMethod("emitStats");
-                            emitStats.invoke(ctrl);
-                        } catch (Throwable ignored) {}
-                    }
-                } catch (Throwable ignored) {}
+                forceEmitRnQualities(rnPlayerView);
+                MAIN.postDelayed(() -> forceEmitRnQualities(rnPlayerView), 350L);
             }
         } finally {
             INTERNAL_QUALITY_APPLY.remove();
@@ -624,6 +892,186 @@ public final class NetworkQualityManager {
         return applied;
     }
 
+    private static void forceEmitRnQualities(Object rnPlayerView) {
+        if (rnPlayerView == null) return;
+        try {
+            Field ctrlField = rnPlayerView.getClass().getDeclaredField("playerController");
+            ctrlField.setAccessible(true);
+            Object ctrl = ctrlField.get(rnPlayerView);
+            if (ctrl == null) return;
+            try {
+                Field keyField = ctrl.getClass().getDeclaredField("lastEmittedQualitiesKey");
+                keyField.setAccessible(true);
+                keyField.set(ctrl, null);
+            } catch (Throwable ignored) {}
+            Method emit = ctrl.getClass().getMethod("emitQualities");
+            emit.invoke(ctrl);
+            try {
+                Method emitStats = ctrl.getClass().getMethod("emitStats");
+                emitStats.invoke(ctrl);
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
+    private static void resetRnLastEmittedQualitiesKey(Object rnPlayerView) {
+        if (rnPlayerView == null) return;
+        try {
+            Field ctrlField = rnPlayerView.getClass().getDeclaredField("playerController");
+            ctrlField.setAccessible(true);
+            Object ctrl = ctrlField.get(rnPlayerView);
+            if (ctrl == null) return;
+            Field keyField = ctrl.getClass().getDeclaredField("lastEmittedQualitiesKey");
+            keyField.setAccessible(true);
+            keyField.set(ctrl, null);
+        } catch (Throwable ignored) {}
+    }
+
+    private static void recordPendingExpectation(Object ivsPlayer, String targetName, boolean targetIsAuto) {
+        if (ivsPlayer == null) return;
+        String safe = targetName == null ? "" : targetName.trim();
+        synchronized (EXPECTATION_LOCK) {
+            PENDING_EXPECTATIONS.put(ivsPlayer, new PendingQualityExpectation(
+                    safe, targetIsAuto, SystemClock.uptimeMillis()));
+        }
+    }
+
+    private static void clearPendingExpectation(Object ivsPlayer) {
+        if (ivsPlayer == null) return;
+        synchronized (EXPECTATION_LOCK) {
+            PENDING_EXPECTATIONS.remove(ivsPlayer);
+        }
+    }
+
+    private static PendingQualityExpectation getActivePendingExpectation(Object ivsPlayer) {
+        if (ivsPlayer == null) return null;
+        synchronized (EXPECTATION_LOCK) {
+            PendingQualityExpectation exp = PENDING_EXPECTATIONS.get(ivsPlayer);
+            if (exp == null) return null;
+            if ((SystemClock.uptimeMillis() - exp.appliedAtMs) > PENDING_QUALITY_EXPECTATION_MS) {
+                PENDING_EXPECTATIONS.remove(ivsPlayer);
+                return null;
+            }
+            return exp;
+        }
+    }
+
+    private static void reconcilePendingExpectation(Object ivsPlayer) {
+        if (ivsPlayer == null) return;
+        PendingQualityExpectation pending = getActivePendingExpectation(ivsPlayer);
+        if (pending == null) return;
+        Boolean autoMode = isAutoQualityEnabled(ivsPlayer);
+        Object cur = readCurrentQuality(ivsPlayer);
+        String liveName = cur == null ? "" : safeTrim(invokeString(cur, "getName"));
+        if (pending.matchesLive(autoMode, liveName)) {
+            clearPendingExpectation(ivsPlayer);
+        }
+    }
+
+    private static Object extractIvsFromCandidate(Object skaOrIvs) {
+        if (skaOrIvs == null) return null;
+        if (skaOrIvs.getClass().getName().startsWith(IVS_PKG)) {
+            return skaOrIvs;
+        }
+        Object direct = readIvsField(skaOrIvs);
+        if (direct != null) return direct;
+        ResolvedNative resolved = resolveNativeIvs(skaOrIvs);
+        return resolved != null ? resolved.ivsPlayer : null;
+    }
+
+    private static Object readCoreListenerSka(Object coreListener) {
+        try {
+            Field f = cachedCoreListenerSkaField;
+            if (f == null || f.getDeclaringClass() != coreListener.getClass()) {
+                f = coreListener.getClass().getDeclaredField("a");
+                f.setAccessible(true);
+                cachedCoreListenerSkaField = f;
+            }
+            return f.get(coreListener);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String readLj0aOriginalSelected(Object lj0a) {
+        try {
+            Field f = cachedLj0aSelectedField;
+            if (f == null || f.getDeclaringClass() != lj0a.getClass()) {
+                f = lj0a.getClass().getDeclaredField("i");
+                f.setAccessible(true);
+                cachedLj0aSelectedField = f;
+            }
+            Object val = f.get(lj0a);
+            return val instanceof String s ? s : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object readLj0aMode(Object lj0a) {
+        try {
+            Field f = cachedLj0aModeField;
+            if (f == null || f.getDeclaringClass() != lj0a.getClass()) {
+                f = lj0a.getClass().getDeclaredField("g");
+                f.setAccessible(true);
+                cachedLj0aModeField = f;
+            }
+            return f.get(lj0a);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String matchQualityKeyInLj0aOptions(Object lj0a, String targetKey) {
+        try {
+            Method g = lj0a.getClass().getMethod("g");
+            Object listObj = g.invoke(lj0a);
+            if (!(listObj instanceof Collection<?> options) || options.isEmpty()) return null;
+            String exactMatch = null;
+            String ignoreCaseMatch = null;
+            for (Object opt : options) {
+                if (opt == null) continue;
+                String optKey = invokeString(opt, "a");
+                if (optKey == null) continue;
+                if (optKey.equals(targetKey)) {
+                    exactMatch = optKey;
+                    break;
+                }
+                if (ignoreCaseMatch == null && optKey.equalsIgnoreCase(targetKey)) {
+                    ignoreCaseMatch = optKey;
+                }
+            }
+            return exactMatch != null ? exactMatch : ignoreCaseMatch;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Object readMq70Ska(Object mq70) {
+        try {
+            Field rField = cachedMq70PlayerHolderField;
+            if (rField == null || rField.getDeclaringClass() != mq70.getClass()) {
+                rField = mq70.getClass().getDeclaredField("r");
+                rField.setAccessible(true);
+                cachedMq70PlayerHolderField = rField;
+            }
+            Object i150 = rField.get(mq70);
+            if (i150 == null) return null;
+            Field eField = cachedI150SkaField;
+            if (eField == null || eField.getDeclaringClass() != i150.getClass()) {
+                eField = i150.getClass().getDeclaredField("e");
+                eField.setAccessible(true);
+                cachedI150SkaField = eField;
+            }
+            return eField.get(i150);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String safeTrim(String value) {
+        return value == null ? "" : value.trim();
+    }
+
     /**
      * Direct verified hook from {@code Lska;->p(Lmnt;)V} on wrapper state transitions.
      */
@@ -634,8 +1082,8 @@ public final class NetworkQualityManager {
         }
         String stateName = mntState == null ? "" : mntState.toString();
         if ("STOPPED".equals(stateName)) {
-            // Stream closed completely; reopening the same channel later counts as a fresh playback start.
-            lastLoadedStreamKey = null;
+            // Do NOT clear lastLoadedStreamKey here: same-stream reloads pass through STOPPED.
+            // Player closure is handled explicitly by onPlayerClosed().
             return;
         }
         if ("PLAYING".equals(stateName)) {
@@ -645,12 +1093,16 @@ public final class NetworkQualityManager {
             }
             try { BackgroundAudioPlayer.onNativeSkaPlaying(); } catch (Throwable ignored) {}
             ensureInitialized();
+            if (!isEnabled() || NativeAudioModeController.isNativeAudioOnlyActive()) return;
             // Fallback only if qualities were not yet populated at READY.
-            if (isEnabled() && !manualOverrideActive && !manualAudioOnly
-                    && !NativeAudioModeController.isNativeAudioOnlyActive()
-                    && pendingStreamStartApply) {
+            if (!manualOverrideActive && !manualAudioOnly && pendingStreamStartApply) {
                 Object ivs = resolveActiveNativeIvs();
                 applyEventDrivenQuality(skaWrapper, ivs, "PLAYING");
+            } else if (pendingDesiredReapply && desiredQuality != null && !manualAudioOnly) {
+                Object ivs = resolveActiveNativeIvs();
+                if (maintainDesiredQuality(skaWrapper, ivs, "PLAYING")) {
+                    pendingDesiredReapply = false;
+                }
             }
         }
     }
@@ -663,9 +1115,21 @@ public final class NetworkQualityManager {
         String applied = applyQualityToNativeAndIvs(wrapper, ivs, preset);
         if (applied != null) {
             pendingStreamStartApply = false;
+            pendingDesiredReapply = false;
             Log.i(TAG, "Applied native stream quality (" + triggerState + "): " + applied
                     + " (preset=" + preset + ", network=" + net + ")");
         }
+    }
+
+    private static boolean maintainDesiredQuality(Object wrapper, Object ivs, String sourceTag) {
+        String target = desiredQuality;
+        if (ivs == null || target == null || target.isEmpty()) return false;
+        String applied = applyQualityToNativeAndIvs(wrapper, ivs, target);
+        if (applied != null) {
+            Log.i(TAG, "Maintained desiredQuality=" + target + " (" + sourceTag + "): " + applied);
+            return true;
+        }
+        return false;
     }
 
     private static String buildStreamKey(Object svtMetadata) {
@@ -744,8 +1208,9 @@ public final class NetworkQualityManager {
     private static String applyQualityToNativeAndIvs(Object wrapper, Object ivsPlayer, String preset) {
         String applied = applyQualityInternal(wrapper, ivsPlayer, preset, 0);
         if (applied != null) {
-            boolean isAuto = "auto".equals(normalizePreset(preset)) || "Auto".equalsIgnoreCase(applied);
-            syncTwitchQualityLabel(isAuto ? "auto" : applied);
+            boolean isAuto = "auto".equalsIgnoreCase(preset != null ? preset.trim() : "")
+                    || "Auto".equalsIgnoreCase(applied);
+            onTriggerApplied(isAuto ? "auto" : applied);
             boolean isAudio = "audio_only".equals(normalizePreset(preset))
                     || applied.toLowerCase(Locale.ROOT).contains("audio")
                     || applied.contains("音声のみ");
@@ -821,14 +1286,25 @@ public final class NetworkQualityManager {
             Method setQuality = findSingleArgMethod(cls, "setQuality");
             if (setQuality == null) return null;
 
+            String trimmedTarget = preset == null ? "" : preset.trim();
+            if (!trimmedTarget.isEmpty() && !"auto".equalsIgnoreCase(trimmedTarget) && capMaxHeight <= 0) {
+                for (IvsQuality item : all) {
+                    if (!item.name.isEmpty() && item.name.equalsIgnoreCase(trimmedTarget)) {
+                        return commitQuality(wrapper, ivsPlayer, setAutoQuality, setQuality, item);
+                    }
+                }
+            }
+
             if ("auto".equals(norm)) {
                 if (capMaxHeight > 0 && !videoOnly.isEmpty()) {
                     IvsQuality capped = pickMaxHeight(videoOnly, capMaxHeight);
                     return commitQuality(wrapper, ivsPlayer, setAutoQuality, setQuality, capped);
                 }
                 if (Boolean.TRUE.equals(isAutoQualityEnabled(ivsPlayer))) {
+                    recordPendingExpectation(ivsPlayer, "auto", true);
                     return "Auto";
                 }
+                recordPendingExpectation(ivsPlayer, "auto", true);
                 boolean wrapperHandled = invokeWrapperQualitySetter(wrapper, "auto");
                 if (wrapperHandled && Boolean.TRUE.equals(isAutoQualityEnabled(ivsPlayer))) {
                     return "Auto";
@@ -861,8 +1337,10 @@ public final class NetworkQualityManager {
             int targetH = parseHeightPreset(norm);
             if (targetH <= 0) {
                 if (Boolean.TRUE.equals(isAutoQualityEnabled(ivsPlayer))) {
+                    recordPendingExpectation(ivsPlayer, "auto", true);
                     return "Auto";
                 }
+                recordPendingExpectation(ivsPlayer, "auto", true);
                 boolean wrapperHandled = invokeWrapperQualitySetter(wrapper, "auto");
                 if (wrapperHandled && Boolean.TRUE.equals(isAutoQualityEnabled(ivsPlayer))) {
                     return "Auto";
@@ -895,21 +1373,24 @@ public final class NetworkQualityManager {
                                         Method setAutoQuality, Method setQuality,
                                         IvsQuality chosen) throws Exception {
         if (chosen == null) return null;
+        String exactName = !chosen.name.isEmpty() ? chosen.name : chosen.label;
         // Skip completely if IVS is already locked onto the exact target quality (prevents double load / rebuffer).
         if (isAlreadyAtTargetQuality(ivsPlayer, chosen)) {
-            return chosen.label;
+            recordPendingExpectation(ivsPlayer, exactName, false);
+            return exactName;
         }
+        recordPendingExpectation(ivsPlayer, exactName, false);
         if (!chosen.name.isEmpty()) {
             boolean wrapperUpdated = invokeWrapperQualitySetter(wrapper, chosen.name);
             if (wrapperUpdated && isAlreadyAtTargetQuality(ivsPlayer, chosen)) {
-                return chosen.label;
+                return exactName;
             }
         }
         if (setAutoQuality != null) {
             try { setAutoQuality.invoke(ivsPlayer, Boolean.FALSE); } catch (Throwable ignored) {}
         }
         setQuality.invoke(ivsPlayer, chosen.raw);
-        return chosen.label;
+        return exactName;
     }
 
     private static boolean isAlreadyAtTargetQuality(Object ivsPlayer, IvsQuality chosen) {
@@ -1147,6 +1628,7 @@ public final class NetworkQualityManager {
         if (!isEnabled()) return;
 
         manualOverrideActive = false;
+        pendingDesiredReapply = false;
         String preset = presetFor(detected);
         applyToAllActivePlayers(detected, preset, showSnackbar);
     }
@@ -1348,6 +1830,30 @@ public final class NetworkQualityManager {
         ResolvedNative(Object wrapper, Object ivsPlayer) {
             this.wrapper = wrapper;
             this.ivsPlayer = ivsPlayer;
+        }
+    }
+
+    private static final class PendingQualityExpectation {
+        final String targetName;
+        final boolean targetIsAuto;
+        final long appliedAtMs;
+
+        PendingQualityExpectation(String targetName, boolean targetIsAuto, long appliedAtMs) {
+            this.targetName = targetName;
+            this.targetIsAuto = targetIsAuto;
+            this.appliedAtMs = appliedAtMs;
+        }
+
+        boolean matchesLive(Boolean liveAutoMode, String liveQualityName) {
+            if (targetIsAuto) {
+                return Boolean.TRUE.equals(liveAutoMode);
+            }
+            if (Boolean.TRUE.equals(liveAutoMode)) {
+                return false;
+            }
+            return liveQualityName != null
+                    && !liveQualityName.isEmpty()
+                    && liveQualityName.equalsIgnoreCase(targetName);
         }
     }
 

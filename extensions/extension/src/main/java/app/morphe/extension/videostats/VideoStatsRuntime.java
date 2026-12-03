@@ -45,19 +45,9 @@ public final class VideoStatsRuntime {
     public static String resolveQualityLabel(Object skaWrapper, String fallbackLabel) {
         if (skaWrapper != null) {
             try {
-                Method getQuality = skaWrapper.getClass().getMethod("c");
-                Object quality = getQuality.invoke(skaWrapper);
-                if (quality != null) {
-                    Method getName = quality.getClass().getMethod("getName");
-                    Object nameObj = getName.invoke(quality);
-                    String liveName = nameObj instanceof String s ? s.trim() : "";
-                    if (!liveName.isEmpty()) {
-                        boolean autoMode = isSkaAutoQualityMode(skaWrapper);
-                        if (autoMode && !"auto".equalsIgnoreCase(liveName)) {
-                            return liveName + " (Auto)";
-                        }
-                        return liveName;
-                    }
+                String resolved = NetworkQualityManager.resolveEffectiveQualityDisplayLabel(skaWrapper, null);
+                if (resolved != null && !resolved.isEmpty()) {
+                    return resolved;
                 }
             } catch (Throwable ignored) {}
         }
@@ -76,35 +66,14 @@ public final class VideoStatsRuntime {
         try {
             Object ska = invokeCachedNoArg(sl2Controller, "x2");
             if (ska != null) {
-                if (isSkaAutoQualityMode(ska)) {
-                    writeControllerV(sl2Controller, "auto");
-                    return "auto";
-                }
-                Object quality = invokeCachedNoArg(ska, "c");
-                if (quality != null) {
-                    Object nameObj = invokeCachedNoArg(quality, "getName");
-                    String liveName = nameObj instanceof String s ? s.trim() : "";
-                    if (!liveName.isEmpty()) {
-                        writeControllerV(sl2Controller, liveName);
-                        return liveName;
-                    }
+                String resolved = NetworkQualityManager.resolveEffectiveQualityKey(ska, null);
+                if (resolved != null && !resolved.isEmpty()) {
+                    writeControllerV(sl2Controller, resolved);
+                    return resolved;
                 }
             }
         } catch (Throwable ignored) {}
         return fallback;
-    }
-
-    private static boolean isSkaAutoQualityMode(Object skaWrapper) {
-        try {
-            Field ivsField = skaWrapper.getClass().getDeclaredField("t");
-            ivsField.setAccessible(true);
-            Object ivs = ivsField.get(skaWrapper);
-            if (ivs != null) {
-                Object autoObj = invokeCachedNoArg(ivs, "isAutoQualityMode");
-                return Boolean.TRUE.equals(autoObj);
-            }
-        } catch (Throwable ignored) {}
-        return false;
     }
 
     private static Object invokeCachedNoArg(Object target, String methodName) throws Exception {

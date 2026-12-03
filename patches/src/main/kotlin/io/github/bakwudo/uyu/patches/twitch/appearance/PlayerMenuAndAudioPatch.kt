@@ -5,6 +5,7 @@ import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLa
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.extensions.InstructionExtensions.replaceInstruction
 import app.morphe.patcher.patch.BytecodePatchContext
+import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.bytecodePatch
 import app.morphe.patcher.patch.resourcePatch
 import com.android.tools.smali.dexlib2.Opcode
@@ -99,6 +100,7 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
         hookSkaNativePlayerLifecycle()
         hookLmq70AutoQualityInterception()
         hookRnPlayerAutoQuality()
+        hookTwitchQualityLabelSync()
         hookManualQualitySelection()
         hookNativeAudioFocusAndPortalPlayers()
         hookNativeAudioModeControllers()
@@ -165,6 +167,20 @@ private fun BytecodePatchContext.hookSkaNativePlayerLifecycle() {
             )
         }
     }
+
+    // 3b. Ltv/twitch/android/shared/player/core/a;->onQualityChanged(Player$Quality)V
+    //     Verified .registers 2 (ins=2, outs=1): p0=v0 (listener), p1=v1 (Quality).
+    //     Upstream method is a no-op; hook entry so Lsl2.v and pending async quality expectations
+    //     settle the instant IVS switches renditions.
+    listenerClass.methods.singleOrNull {
+        it.name == "onQualityChanged" &&
+            it.parameterTypes.size == 1 &&
+            it.parameterTypes[0].toString() == "Lcom/amazonaws/ivs/player/Quality;" &&
+            it.returnType == "V"
+    }?.addInstructions(
+        0,
+        "invoke-static { p0, p1 }, $NET_QUALITY_MGR->onCorePlayerListenerQualityChanged(Ljava/lang/Object;Ljava/lang/Object;)V",
+    )
 
     // 4. Lska;->start()V: when READY arrived with Lska.A == false (transitioning to PAUSED),
     //    start() applies Lska.E and then invokes Player;->play()V at 0x003b. Hook right before
@@ -308,6 +324,148 @@ private fun BytecodePatchContext.hookRnPlayerAutoQuality() {
         nop
         """.trimIndent(),
     )
+
+    // 4. handleQualityChanged$lambda$0(TwitchIVSPlayerView)V (verified .registers 2, ins=1: p0=v1):
+    //    reconcile pending async quality expectation and clear lastEmittedQualitiesKey before
+    //    playerController.emitQualities() so RN JS always receives the settled rendition label.
+    rnClass.methods.singleOrNull {
+        it.name == "handleQualityChanged\$lambda\$0" &&
+            it.parameterTypes.size == 1 &&
+            it.parameterTypes[0].toString() == "Lcom/twitchrn/player/TwitchIVSPlayerView;" &&
+            it.returnType == "V"
+    }?.addInstructions(
+        0,
+        "invoke-static { p0 }, $NET_QUALITY_MGR->onRnQualityChanged(Ljava/lang/Object;)V",
+    )
+
+    // 5. TwitchRNTheatreInitialPropsBuilder.build(...):
+    //    filter Lv280;->q("_live", "auto") so RN JS doesn't initialize its quality label or trigger
+    //    a stale fixed-quality restore from Lv280 while auto network quality is active.
+    classDefByOrNull(
+        "Ltv/twitch/android/feature/discovery/feed/rn/theatre/TwitchRNTheatreInitialPropsBuilder;",
+    )?.let { propsDef ->
+        val propsClass = mutableClassDefBy(propsDef.type)
+        val buildMethod = propsClass.methods.singleOrNull {
+            it.name == "build" && it.returnType == "Landroid/os/Bundle;"
+        }
+        if (buildMethod != null) {
+            val insns = buildMethod.instructions
+            val qCallIdx = insns.indexOfFirst { insn ->
+                if (insn.opcode != Opcode.INVOKE_VIRTUAL) return@indexOfFirst false
+                val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: return@indexOfFirst false
+                ref.definingClass == "Lv280;" &&
+                    ref.name == "q" &&
+                    ref.parameterTypes.size == 2 &&
+                    ref.returnType == "Ljava/lang/String;"
+            }
+            if (qCallIdx >= 0 && qCallIdx + 1 < insns.size && insns[qCallIdx + 1].opcode == Opcode.MOVE_RESULT_OBJECT) {
+                val destReg = (insns[qCallIdx + 1] as OneRegisterInstruction).registerA
+                val invokeLine = if (destReg <= 15) {
+                    "invoke-static { v$destReg }, $NET_QUALITY_MGR->resolveRnInitialQuality(Ljava/lang/String;)Ljava/lang/String;"
+                } else {
+                    "invoke-static/range { v$destReg .. v$destReg }, $NET_QUALITY_MGR->resolveRnInitialQuality(Ljava/lang/String;)Ljava/lang/String;"
+                }
+                buildMethod.addInstructions(
+                    qCallIdx + 2,
+                    """
+                    $invokeLine
+                    move-result-object v$destReg
+                    """.trimIndent(),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Synchronizes Twitch 31.3.1's native quality labels and gear-menu checkmarks across Classic Live,
+ * Classic VOD, and Vertical/Compose Theatre with the live IVS rendition (including short async
+ * switch lag absorption):
+ * 1. `Lj0a;->f()Ljava/lang/String;` (Classic Live & VOD options model read by `Las10;->D2`):
+ *    Classic Live populates `Lj0a.i` from `Lpot` (`Lv280` saved pref) rather than `Lsl2;->s1()`.
+ *    Verified `.registers 1 (ins=1, outs=0)` -> `p0` = `v0`, so `invoke-static { p0 }` +
+ *    `move-result-object v0` + `return-object v0` requires zero extra registers.
+ * 2. `Lmq70;->c2()Ljava/lang/String;` (Vertical / Compose Theatre current quality key):
+ *    Verified `.registers 4 (ins=1, outs=2)` -> `v0` is free at entry.
+ * 3. `Lpp60;->l(List, String, Function1, Lux9, I)V` (Compose quality picker sheet):
+ *    Updates its unkeyed `remember { mutableStateOf(selectedQuality) }` (`Lwoq`) whenever the
+ *    incoming `selectedQuality` parameter changes (e.g. live Wi-Fi <-> Mobile handover).
+ */
+private fun BytecodePatchContext.hookTwitchQualityLabelSync() {
+    // 1. Classic Live/VOD gear menu selected quality key: Lj0a;->f()Ljava/lang/String;
+    classDefByOrNull("Lj0a;")?.let { j0aDef ->
+        mutableClassDefBy(j0aDef.type).methods.singleOrNull {
+            it.name == "f" && it.parameterTypes.isEmpty() && it.returnType == "Ljava/lang/String;"
+        }?.addInstructions(
+            0,
+            """
+            invoke-static { p0 }, $NET_QUALITY_MGR->resolveClassicLiveQualityKey(Ljava/lang/Object;)Ljava/lang/String;
+            move-result-object v0
+            return-object v0
+            """.trimIndent(),
+        )
+    }
+
+    // 2. Vertical / Compose Theatre current quality key: Lmq70;->c2()Ljava/lang/String;
+    classDefByOrNull("Lmq70;")?.let { mq70Def ->
+        mutableClassDefBy(mq70Def.type).methods.singleOrNull {
+            it.name == "c2" && it.parameterTypes.isEmpty() && it.returnType == "Ljava/lang/String;"
+        }?.addInstructionsWithLabels(
+            0,
+            """
+            invoke-static { p0 }, $NET_QUALITY_MGR->resolveVerticalQualityKey(Ljava/lang/Object;)Ljava/lang/String;
+            move-result-object v0
+            if-eqz v0, :kizu_mq70_c2_orig
+            return-object v0
+            :kizu_mq70_c2_orig
+            nop
+            """.trimIndent(),
+        )
+    }
+
+    // 3. Compose quality sheet unkeyed remember state sync: Lpp60;->l(List, String, Function1, Lux9, I)V
+    classDefByOrNull("Lpp60;")?.let { pp60Def ->
+        val pp60Class = mutableClassDefBy(pp60Def.type)
+        val qualityListMethod = pp60Class.methods.singleOrNull {
+            it.name == "l" &&
+                it.parameterTypes.size == 5 &&
+                it.parameterTypes[0].toString() == "Ljava/util/List;" &&
+                it.parameterTypes[1].toString() == "Ljava/lang/String;" &&
+                it.parameterTypes[2].toString() == "Lkotlin/jvm/functions/Function1;" &&
+                it.parameterTypes[3].toString() == "Lux9;" &&
+                it.parameterTypes[4].toString() == "I" &&
+                it.returnType == "V"
+        }
+        if (qualityListMethod != null) {
+            val insns = qualityListMethod.instructions
+            val mutableStateInitIdx = insns.indexOfFirst { insn ->
+                if (insn.opcode != Opcode.INVOKE_STATIC) return@indexOfFirst false
+                val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: return@indexOfFirst false
+                ref.definingClass == "Landroidx/compose/runtime/j;" &&
+                    ref.name == "e" &&
+                    ref.parameterTypes.size == 1 &&
+                    ref.returnType == "Lwoq;"
+            }
+            if (mutableStateInitIdx >= 0) {
+                val selectedReg = (insns[mutableStateInitIdx] as FiveRegisterInstruction).registerC
+                val castIdx = (mutableStateInitIdx + 1 until minOf(mutableStateInitIdx + 6, insns.size)).firstOrNull { i ->
+                    val insn = insns[i]
+                    if (insn.opcode != Opcode.CHECK_CAST) return@firstOrNull false
+                    val ref = (insn as? ReferenceInstruction)?.reference as? TypeReference ?: return@firstOrNull false
+                    ref.type == "Lwoq;"
+                }
+                if (castIdx != null) {
+                    val stateReg = (insns[castIdx] as OneRegisterInstruction).registerA
+                    if (stateReg <= 15 && selectedReg <= 15) {
+                        qualityListMethod.addInstructions(
+                            castIdx + 1,
+                            "invoke-static { v$stateReg, v$selectedReg }, $NET_QUALITY_MGR->syncComposeQualityState(Ljava/lang/Object;Ljava/lang/String;)V",
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -318,30 +476,32 @@ private fun BytecodePatchContext.hookRnPlayerAutoQuality() {
  * - Compose / Vertical Theatre: `Lmq70;->j2(Ljava/lang/String;)V` (regs=10, ins=2 -> p1=v9)
  */
 private fun BytecodePatchContext.hookManualQualitySelection() {
-    classDefByOrNull("Lypt;")?.let { cls ->
+    val w2 = classDefByOrNull("Lypt;")?.let { cls ->
         mutableClassDefBy(cls.type).methods.singleOrNull {
             it.name == "w2" &&
                 it.parameterTypes.size == 2 &&
                 it.parameterTypes[0].toString() == "Lxst;" &&
                 it.parameterTypes[1].toString() == "Ljava/lang/String;" &&
                 it.returnType == "V"
-        }?.addInstructions(
-            0,
-            "invoke-static { p2 }, $NET_QUALITY_MGR->onUserManualQualitySelected(Ljava/lang/String;)V",
-        )
-    }
+        }
+    } ?: throw PatchException("Manual quality hook: Lypt;->w2(Lxst;Ljava/lang/String;)V not found")
+    w2.addInstructions(
+        0,
+        "invoke-static { p2 }, $NET_QUALITY_MGR->onUserManualQualitySelected(Ljava/lang/String;)V",
+    )
 
-    classDefByOrNull("Lmq70;")?.let { cls ->
+    val j2 = classDefByOrNull("Lmq70;")?.let { cls ->
         mutableClassDefBy(cls.type).methods.singleOrNull {
             it.name == "j2" &&
                 it.parameterTypes.size == 1 &&
                 it.parameterTypes[0].toString() == "Ljava/lang/String;" &&
                 it.returnType == "V"
-        }?.addInstructions(
-            0,
-            "invoke-static { p1 }, $NET_QUALITY_MGR->onUserManualQualitySelected(Ljava/lang/String;)V",
-        )
-    }
+        }
+    } ?: throw PatchException("Manual quality hook: Lmq70;->j2(Ljava/lang/String;)V not found")
+    j2.addInstructions(
+        0,
+        "invoke-static { p1 }, $NET_QUALITY_MGR->onUserManualQualitySelected(Ljava/lang/String;)V",
+    )
 }
 
 /**
@@ -573,6 +733,13 @@ private fun BytecodePatchContext.hookNativeAudioModeControllers() {
         }?.addInstructions(
             0,
             "invoke-static/range { p0 .. p0 }, $NATIVE_AUDIO_CTRL->registerVerticalFragment(Ljava/lang/Object;)V",
+        )
+
+        mutableVt.methods.singleOrNull {
+            it.name == "onDestroyView" && it.parameterTypes.isEmpty() && it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static {}, $NET_QUALITY_MGR->onPlayerClosed()V",
         )
     }
 

@@ -95,6 +95,7 @@ public final class NativeAudioModeController {
     public static void unregisterTheatrePresenter(Object lqs30) {
         if (lqs30 != null && lastTheatrePresenterRef.get() == lqs30) {
             lastTheatrePresenterRef = new WeakReference<>(null);
+            NetworkQualityManager.onPlayerClosed();
         }
     }
 
