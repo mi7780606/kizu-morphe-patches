@@ -593,6 +593,41 @@ private fun BytecodePatchContext.hookNativeAudioModeControllers() {
             """.trimIndent(),
         )
     }
+
+    // Verified Twitch 31.3.1 `ViewerLandingActivity`:
+    // When PiP closes via moveTaskToBack(true), onStop() sets P2=true before
+    // onPictureInPictureModeChanged(false) runs, causing Twitch to set Q2=true and remove
+    // TheatreModeFragment inside onStart(). Hook both to clear Q2/P2 when keeping the stream open.
+    // - onStart()V: regs=13, ins=1 (p0=v12, intact at index 0)
+    // - onPictureInPictureModeChanged(Z, Configuration)V: regs=7, ins=3 (p0=v4, p1=v5, intact at RETURN_VOID)
+    classDefByOrNull("Ltv/twitch/android/feature/viewer/landing/ViewerLandingActivity;")?.let { vlaDef ->
+        val mutableVla = mutableClassDefBy(vlaDef.type)
+
+        mutableVla.methods.singleOrNull {
+            it.name == "onStart" && it.parameterTypes.isEmpty() && it.returnType == "V"
+        }?.addInstructions(
+            0,
+            "invoke-static { p0 }, $NATIVE_AUDIO_CTRL->onLandingActivityStart(Landroid/app/Activity;)V",
+        )
+
+        mutableVla.methods.singleOrNull {
+            it.name == "onPictureInPictureModeChanged" &&
+                it.parameterTypes.size == 2 &&
+                it.parameterTypes[0].toString() == "Z" &&
+                it.parameterTypes[1].toString() == "Landroid/content/res/Configuration;" &&
+                it.returnType == "V"
+        }?.let { pipChanged ->
+            val retIndices = pipChanged.instructions.indices.filter {
+                pipChanged.instructions[it].opcode == Opcode.RETURN_VOID
+            }
+            retIndices.asReversed().forEach { retIdx ->
+                pipChanged.addInstructions(
+                    retIdx,
+                    "invoke-static { p0, p1 }, $NATIVE_AUDIO_CTRL->onLandingPipModeChanged(Landroid/app/Activity;Z)V",
+                )
+            }
+        }
+    }
 }
 
 /**

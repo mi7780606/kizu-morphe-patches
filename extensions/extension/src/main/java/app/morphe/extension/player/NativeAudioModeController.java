@@ -136,6 +136,44 @@ public final class NativeAudioModeController {
         return isNativeAudioOnlyActive();
     }
 
+    /**
+     * Hooked at exit of {@code ViewerLandingActivity;->onPictureInPictureModeChanged(Z, Configuration)V}.
+     * When PiP closes via {@code moveTaskToBack(true)} after switching to native Audio-Only, Android
+     * runs {@code onStop()} ({@code P2 = true}) before {@code onPictureInPictureModeChanged(false)},
+     * causing Twitch to set {@code Q2 = true} ("PiP dismissed by user -> remove TheatreModeFragment
+     * on next onStart()"). Clear {@code Q2} immediately so the listening stream stays open on reopen.
+     */
+    public static void onLandingPipModeChanged(Activity activity, boolean isInPictureInPictureMode) {
+        if (activity == null || isInPictureInPictureMode) return;
+        if (shouldKeepStreamOnReopen()) {
+            clearLandingPipDismissFlags(activity);
+        }
+    }
+
+    /**
+     * Hooked at entry of {@code ViewerLandingActivity;->onStart()V}, strictly BEFORE Twitch reads
+     * {@code ViewerLandingActivity.Q2} and calls {@code Lcal.b(cal, this, theatreFragment, 60)}
+     * to remove {@code TheatreModeFragment}.
+     */
+    public static void onLandingActivityStart(Activity activity) {
+        if (activity == null) return;
+        if (shouldKeepStreamOnReopen()) {
+            clearLandingPipDismissFlags(activity);
+        }
+    }
+
+    private static boolean shouldKeepStreamOnReopen() {
+        return pendingReopenListeningStream
+                || isNativeAudioOnlyActive()
+                || SystemClock.uptimeMillis() < forceNativeBgAudioUntilMs;
+    }
+
+    private static void clearLandingPipDismissFlags(Activity activity) {
+        if (activity == null) return;
+        writeBooleanField(activity, "Q2", false);
+        writeBooleanField(activity, "P2", false);
+    }
+
     public static boolean isInternalModeSwitch() {
         return Boolean.TRUE.equals(INTERNAL_MODE_SWITCH.get());
     }
@@ -210,6 +248,7 @@ public final class NativeAudioModeController {
             try { MultiStreamManager.closeAllForAudioOnly(); } catch (Throwable ignored) {}
             try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
 
+            captureListeningStream();
             boolean ok = switchToNativeAudioOnlyMode(activity, false);
             if (ok && activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
                 TwitchUi.showSnackbar(activity, "音声のみモードに切り替えました", null, 2200L);
@@ -311,6 +350,9 @@ public final class NativeAudioModeController {
                 if (activity.isInPictureInPictureMode()) return;
             } catch (Throwable ignored) {}
         }
+        if (shouldKeepStreamOnReopen()) {
+            clearLandingPipDismissFlags(activity);
+        }
         if (!pendingReopenListeningStream) return;
         pendingReopenListeningStream = false;
 
@@ -319,6 +361,7 @@ public final class NativeAudioModeController {
 
         MAIN.postDelayed(() -> {
             if (activity.isFinishing() || activity.isDestroyed()) return;
+            clearLandingPipDismissFlags(activity);
             Object qs30 = resolveActiveTheatrePresenter();
             if (qs30 != null) {
                 Object modeCtrl = readField(qs30, "B");
@@ -353,7 +396,7 @@ public final class NativeAudioModeController {
                     Log.w(TAG, "Fallback stream reopen failed: " + t.getMessage());
                 }
             }
-        }, 100L);
+        }, 120L);
     }
 
     // ---- Native Twitch 31.3.1 Switching Internals ----
