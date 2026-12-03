@@ -24,6 +24,7 @@ import app.morphe.extension.KizuRuntime;
 import app.morphe.extension.Utils;
 import app.morphe.extension.ads.BlockAdsPatch;
 import app.morphe.extension.player.BackgroundAudioPlayer;
+import app.morphe.extension.player.PipControlsBridge;
 import app.morphe.extension.settings.Settings;
 import app.morphe.extension.settings.TwitchUi;
 
@@ -139,17 +140,66 @@ public final class AdBypassOverlayPlayer {
         }
     }
 
-    static void onActivityPaused(Activity activity) {
+    /** Returns true while an ad-bypass overlay player is currently active. */
+    public static boolean isActive() {
+        ActiveOverlay cur = active;
+        return cur != null && !cur.released;
+    }
+
+    /** Returns true if the user explicitly paused the ad-bypass player from PiP controls. */
+    public static boolean isUserPaused() {
+        ActiveOverlay cur = active;
+        return cur != null && !cur.released && cur.userPausedInPip;
+    }
+
+    /** Returns the active ad-bypass channel login (lowercase), or null if inactive. */
+    public static String getActiveChannelLogin() {
+        ActiveOverlay cur = active;
+        return (cur != null && !cur.released) ? cur.channelLogin : null;
+    }
+
+    /** Toggles Play/Pause on the active ad-bypass player from the Android PiP action button. */
+    public static void togglePlayPauseFromPip() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            MAIN.post(AdBypassOverlayPlayer::togglePlayPauseFromPip);
+            return;
+        }
+        ActiveOverlay cur = active;
+        if (cur != null && !cur.released) {
+            cur.toggleUserPauseInPip();
+        }
+    }
+
+    static void onActivityStarted(Activity activity) {
         ActiveOverlay cur = active;
         if (cur != null && cur.belongsToActivity(activity)) {
-            cur.pause();
+            cur.resumeByLifecycle();
+        }
+    }
+
+    static void onActivityPaused(Activity activity) {
+        // Android PiP keeps the Activity visible in STARTED + PAUSED state (official Android PiP
+        // lifecycle: pause playback in onStop, never in onPause). Refresh PiP controls on entry.
+        if (activity != null && android.os.Build.VERSION.SDK_INT >= 26) {
+            try {
+                if (activity.isInPictureInPictureMode()) {
+                    PipControlsBridge.onEnteredPip(activity);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    static void onActivityStopped(Activity activity) {
+        ActiveOverlay cur = active;
+        if (cur != null && cur.belongsToActivity(activity)) {
+            cur.pauseByLifecycle();
         }
     }
 
     static void onActivityResumed(Activity activity) {
         ActiveOverlay cur = active;
         if (cur != null && cur.belongsToActivity(activity)) {
-            cur.resume();
+            cur.resumeByLifecycle();
         }
     }
 
@@ -182,6 +232,7 @@ public final class AdBypassOverlayPlayer {
         private boolean streamRevealed;
         private boolean adCovered;
         private boolean userMuted;
+        private boolean userPausedInPip;
         private boolean retryScheduled;
         private boolean pausedByLifecycle;
         private boolean released;
@@ -323,6 +374,10 @@ public final class AdBypassOverlayPlayer {
             container.addOnLayoutChangeListener(containerLayoutListener);
             fitVideoAspect16x9(container.getWidth(), container.getHeight());
 
+            Activity act = activityRef.get();
+            if (act != null) {
+                MAIN.post(() -> PipControlsBridge.refreshPipActions(act));
+            }
             loadBackupStream();
         }
 
@@ -374,9 +429,12 @@ public final class AdBypassOverlayPlayer {
         private void onPlaybackReady() {
             if (released || adCovered) return;
             streamRevealed = true;
-            if (!pausedByLifecycle) {
+            if (!pausedByLifecycle && !userPausedInPip) {
                 player.setAdMuted(false);
                 player.setMuted(userMuted);
+            } else if (userPausedInPip) {
+                player.setMuted(true);
+                player.pause();
             }
             setAdBlockCoverVisible(false);
             updateMuteChip();
@@ -398,7 +456,7 @@ public final class AdBypassOverlayPlayer {
                 adCovered = false;
                 player.setAdMuted(false);
                 if (streamRevealed) {
-                    if (!pausedByLifecycle) {
+                    if (!pausedByLifecycle && !userPausedInPip) {
                         player.setMuted(userMuted);
                     }
                     setAdBlockCoverVisible(false);
@@ -432,7 +490,7 @@ public final class AdBypassOverlayPlayer {
         private void toggleUserMute() {
             if (released) return;
             userMuted = !userMuted;
-            if (streamRevealed && !adCovered && !pausedByLifecycle) {
+            if (streamRevealed && !adCovered && !pausedByLifecycle && !userPausedInPip) {
                 player.setMuted(userMuted);
             }
             updateMuteChip();
@@ -482,16 +540,40 @@ public final class AdBypassOverlayPlayer {
             statusChip.setClickable(!hideChip);
         }
 
-        void pause() {
+        void toggleUserPauseInPip() {
+            if (released) return;
+            userPausedInPip = !userPausedInPip;
+            if (userPausedInPip) {
+                player.setMuted(true);
+                player.pause();
+            } else if (!pausedByLifecycle) {
+                if (streamRevealed && !adCovered) {
+                    player.setMuted(userMuted);
+                }
+                player.resume();
+            }
+        }
+
+        void pauseByLifecycle() {
             if (released) return;
             pausedByLifecycle = true;
             player.setMuted(true);
             player.pause();
         }
 
-        void resume() {
+        void resumeByLifecycle() {
             if (released) return;
             pausedByLifecycle = false;
+            // Clear PiP-only manual pause once the user returns to full-screen app UI.
+            Activity act = activityRef.get();
+            if (act != null && android.os.Build.VERSION.SDK_INT >= 26) {
+                try {
+                    if (!act.isInPictureInPictureMode()) {
+                        userPausedInPip = false;
+                    }
+                } catch (Throwable ignored) {}
+            }
+            if (userPausedInPip) return;
             if (streamRevealed && !adCovered) {
                 player.setMuted(userMuted);
             }
@@ -530,6 +612,10 @@ public final class AdBypassOverlayPlayer {
                         try { group.removeView(rootView); } catch (Throwable ignored) {}
                     }
                 });
+            }
+            Activity act = activityRef.get();
+            if (act != null) {
+                MAIN.post(() -> PipControlsBridge.refreshPipActions(act));
             }
         }
     }

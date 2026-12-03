@@ -284,10 +284,18 @@ public final class MultiStreamManager {
         }
     }
 
+    public static void onActivityStarted(Activity activity) {
+        AdBypassOverlayPlayer.onActivityStarted(activity);
+    }
+
     public static void onActivityPaused(Activity activity) {
         if (activePip != null && activePip.belongsTo(activity)) activePip.pause();
         if (activeDialog != null && activeDialog.belongsTo(activity)) activeDialog.pause();
         AdBypassOverlayPlayer.onActivityPaused(activity);
+    }
+
+    public static void onActivityStopped(Activity activity) {
+        AdBypassOverlayPlayer.onActivityStopped(activity);
     }
 
     public static void onActivityResumed(Activity activity) {

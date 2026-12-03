@@ -29,6 +29,7 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
@@ -159,23 +160,31 @@ public final class BackgroundAudioPlayer {
 
     public static boolean enterPictureInPictureMode(Activity activity, PictureInPictureParams params) {
         if (activity == null) return false;
+        hostActivityRef = new WeakReference<>(activity);
         if (shouldSuppressSystemPip()) {
             Log.i(TAG, "Suppressed PiP entry (Audio-Only / Multi-View active)");
             disableAutoPipOnActivity(activity);
             return false;
         }
         if (Boolean.TRUE.equals(IN_PIP_CALL.get())) return false;
+        PictureInPictureParams effective = PipControlsBridge.augmentEnterParams(activity, params);
         IN_PIP_CALL.set(Boolean.TRUE);
+        boolean entered = false;
         try {
-            return activity.enterPictureInPictureMode(params);
+            entered = activity.enterPictureInPictureMode(effective);
+            return entered;
         } finally {
             IN_PIP_CALL.remove();
+            if (entered) {
+                PipControlsBridge.onEnteredPip(activity);
+            }
         }
     }
 
     @SuppressWarnings("deprecation")
     public static void enterPictureInPictureMode(Activity activity) {
         if (activity == null) return;
+        hostActivityRef = new WeakReference<>(activity);
         if (shouldSuppressSystemPip()) {
             Log.i(TAG, "Suppressed legacy PiP entry (Audio-Only / Multi-View active)");
             disableAutoPipOnActivity(activity);
@@ -187,11 +196,14 @@ public final class BackgroundAudioPlayer {
             activity.enterPictureInPictureMode();
         } finally {
             IN_PIP_CALL.remove();
+            PipControlsBridge.onEnteredPip(activity);
         }
     }
 
     public static void setPictureInPictureParams(Activity activity, PictureInPictureParams params) {
         if (activity == null) return;
+        hostActivityRef = new WeakReference<>(activity);
+        PipControlsBridge.rememberActivity(activity);
         boolean suppress = shouldSuppressSystemPip();
         if (!suppress && params != null && Build.VERSION.SDK_INT >= 31) {
             try {
@@ -211,6 +223,22 @@ public final class BackgroundAudioPlayer {
             } else {
                 activity.setPictureInPictureParams(params);
             }
+        } catch (Throwable ignored) {
+        } finally {
+            IN_PIP_CALL.remove();
+        }
+    }
+
+    /**
+     * Applies PiP params directly from {@link PipControlsBridge} bypassing our suppression guard
+     * only when PiP is genuinely allowed.
+     */
+    static void applyDirectPipParams(Activity activity, PictureInPictureParams params) {
+        if (activity == null || params == null || shouldSuppressSystemPip()) return;
+        if (Boolean.TRUE.equals(IN_PIP_CALL.get())) return;
+        IN_PIP_CALL.set(Boolean.TRUE);
+        try {
+            activity.setPictureInPictureParams(params);
         } catch (Throwable ignored) {
         } finally {
             IN_PIP_CALL.remove();
@@ -305,16 +333,46 @@ public final class BackgroundAudioPlayer {
     }
 
     public static void start(Activity activity, View anchorView) {
+        startInternal(activity, anchorView, false);
+    }
+
+    /**
+     * Switches directly from an active Android PiP window into PiP-free Background Audio-Only
+     * mode: starts the foreground audio service while the PiP window is still visible (satisfying
+     * Android 12–16 FGS rules), then moves the Twitch task to the back so the PiP window closes
+     * cleanly while the user remains on their current app / home screen.
+     */
+    public static void startFromPip(Activity pipActivity) {
+        Activity act = pipActivity != null ? pipActivity : hostActivityRef.get();
+        if (act == null) act = Utils.getCurrentActivity();
+        if (startInternal(act, null, true) && act != null && !act.isFinishing() && !act.isDestroyed()) {
+            try {
+                act.moveTaskToBack(true);
+            } catch (Throwable t) {
+                Log.w(TAG, "moveTaskToBack failed after PiP->Audio transition: " + t.getMessage());
+            }
+        }
+    }
+
+    private static boolean startInternal(Activity activity, View anchorView, boolean fromPip) {
         String channel = BlockAdsPatch.getCurrentLiveChannelLogin();
         if (channel == null || channel.trim().isEmpty()) {
-            if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+            channel = AdBypassOverlayPlayer.getActiveChannelLogin();
+        }
+        if (channel == null || channel.trim().isEmpty()) {
+            if (fromPip) {
+                Context ctx = activity != null ? activity.getApplicationContext() : Utils.getContext();
+                if (ctx != null) {
+                    Toast.makeText(ctx, "ライブ配信中のみ音声のみモードを利用できます", Toast.LENGTH_SHORT).show();
+                }
+            } else if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
                 TwitchUi.showSnackbar(activity, "ライブ配信中のみ音声バックグラウンド再生を利用できます", null, 2400L);
             }
-            return;
+            return false;
         }
         final String cleanChannel = channel.trim().toLowerCase(Locale.ROOT);
         Context baseCtx = activity != null ? activity : (anchorView != null ? anchorView.getContext() : Utils.getContext());
-        if (baseCtx == null) return;
+        if (baseCtx == null) return false;
         final Context appCtx = baseCtx.getApplicationContext();
 
         final int gen = ++sessionGen;
@@ -341,12 +399,17 @@ public final class BackgroundAudioPlayer {
         // 3. Start Foreground Service (mediaPlayback) so Android 14-17 never freezes background audio.
         BackgroundAudioService.startOrUpdate(appCtx, cleanChannel);
 
-        if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+        if (fromPip) {
+            try {
+                Toast.makeText(appCtx, "音声のみモードに切り替えました", Toast.LENGTH_SHORT).show();
+            } catch (Throwable ignored) {}
+        } else if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
             TwitchUi.showSnackbar(activity, "音声のみモード（PiPなしバックグラウンド再生）に切り替えました", null, 2500L);
         }
 
         // 4. Resolve audio_only HLS playlist and start headless playback.
         loadAudioStream(appCtx, cleanChannel, gen);
+        return true;
     }
 
     public static void togglePause() {

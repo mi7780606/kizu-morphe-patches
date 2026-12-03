@@ -25,6 +25,7 @@ import org.w3c.dom.Element
 
 private const val OPTIONS_SUPPORT = "$EXTENSION_PACKAGE/appearance/PlayerOptionsMenuSupport;"
 private const val BG_AUDIO_PLAYER = "$EXTENSION_PACKAGE/player/BackgroundAudioPlayer;"
+private const val PIP_CONTROLS_BRIDGE = "$EXTENSION_PACKAGE/player/PipControlsBridge;"
 private const val NET_QUALITY_MGR = "$EXTENSION_PACKAGE/player/NetworkQualityManager;"
 private const val BLOCK_ADS_PATCH = "$EXTENSION_PACKAGE/ads/BlockAdsPatch;"
 private const val BG_AUDIO_SERVICE_CLASS = "app.morphe.extension.player.BackgroundAudioService"
@@ -100,6 +101,7 @@ internal val playerMenuAndAudioPatch = bytecodePatch {
         hookManualQualitySelection()
         hookNativeAudioFocusAndPortalPlayers()
         hookTheatrePipController()
+        hookPipRemoteActions()
         hookPictureInPictureCalls()
     }
 }
@@ -423,6 +425,67 @@ private fun BytecodePatchContext.hookTheatrePipController() {
             nop
             """.trimIndent(),
         )
+    }
+}
+
+/**
+ * Augments Twitch 31.3.1's PiP `RemoteAction` lists with Kizu's Audio-Only mode switch button
+ * and Ad-Bypass Play/Pause controls:
+ * 1. `Ldyq;->e(ZZ)V` (Classic & Vertical Theatre): right before `Builder.setActions(List)`.
+ *    Verified `.registers 12 (ins=3, outs=5)`: `p0=v9 (Ldyq)`, `v0=ArrayList`, `v1` is dead at `setActions`.
+ * 2. `Ls4k;->N(ThemedReactContext,Z,Luq1)ArrayList` (RN video PiP): right before `return-object`.
+ */
+private fun BytecodePatchContext.hookPipRemoteActions() {
+    classDefByOrNull("Ldyq;")?.let { dyqDef ->
+        val mutableDyq = mutableClassDefBy(dyqDef.type)
+        val updateActions = mutableDyq.methods.singleOrNull {
+            it.name == "e" &&
+                it.parameterTypes.map { p -> p.toString() } == listOf("Z", "Z") &&
+                it.returnType == "V"
+        }
+        val actField = mutableDyq.fields.firstOrNull { it.name == "a" }
+        if (updateActions != null && actField != null) {
+            val setActionsIdx = updateActions.instructions.indexOfFirst { insn ->
+                if (insn.opcode != Opcode.INVOKE_VIRTUAL) return@indexOfFirst false
+                val ref = (insn as? ReferenceInstruction)?.reference as? MethodReference ?: return@indexOfFirst false
+                ref.definingClass == "Landroid/app/PictureInPictureParams\$Builder;" &&
+                    ref.name == "setActions"
+            }
+            if (setActionsIdx >= 0) {
+                val listReg = (updateActions.instructions[setActionsIdx] as FiveRegisterInstruction).registerD
+                val scratchReg = if (listReg != 1) 1 else 2
+                updateActions.addInstructions(
+                    setActionsIdx,
+                    """
+                    iget-object v$scratchReg, p0, Ldyq;->a:${actField.type}
+                    invoke-static { v$scratchReg, v$listReg }, $PIP_CONTROLS_BRIDGE->augmentClassicPipActions(Landroid/app/Activity;Ljava/util/ArrayList;)V
+                    """.trimIndent(),
+                )
+            }
+        }
+    }
+
+    classDefByOrNull("Ls4k;")?.let { s4kDef ->
+        val mutableS4k = mutableClassDefBy(s4kDef.type)
+        val rnActions = mutableS4k.methods.singleOrNull {
+            it.name == "N" &&
+                it.parameterTypes.size == 3 &&
+                it.parameterTypes[0].toString() == "Lcom/facebook/react/uimanager/ThemedReactContext;" &&
+                it.parameterTypes[1].toString() == "Z" &&
+                it.returnType == "Ljava/util/ArrayList;"
+        }
+        if (rnActions != null) {
+            val retIndices = rnActions.instructions.indices.filter {
+                rnActions.instructions[it].opcode == Opcode.RETURN_OBJECT
+            }
+            retIndices.asReversed().forEach { retIdx ->
+                val retReg = (rnActions.instructions[retIdx] as OneRegisterInstruction).registerA
+                rnActions.addInstructions(
+                    retIdx,
+                    "invoke-static { v$retReg }, $PIP_CONTROLS_BRIDGE->augmentRnPipActions(Ljava/util/ArrayList;)V",
+                )
+            }
+        }
     }
 }
 

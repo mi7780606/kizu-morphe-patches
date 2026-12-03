@@ -53,6 +53,7 @@ public final class Utils {
                     try { HypeTrainHider.onActivityStarted(activity); } catch (Throwable ignored) {}
                     try { KizuUiTweaks.onActivityStarted(activity); } catch (Throwable ignored) {}
                     try { BottomCreateButtonHider.onActivityStarted(activity); } catch (Throwable ignored) {}
+                    try { MultiStreamManager.onActivityStarted(activity); } catch (Throwable ignored) {}
                 }
                 @Override public void onActivityResumed(Activity activity) {
                     currentActivity = activity;
@@ -68,6 +69,7 @@ public final class Utils {
                 }
                 @Override public void onActivityStopped(Activity activity) {
                     if (startedActivities > 0) startedActivities--;
+                    try { MultiStreamManager.onActivityStopped(activity); } catch (Throwable ignored) {}
                 }
                 @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
                 @Override public void onActivityDestroyed(Activity activity) {
