@@ -470,12 +470,34 @@ private fun BytecodePatchContext.hookTwitchQualityLabelSync() {
 
 /**
  * Hooks Twitch 31.3.1's verified user-only manual quality selection entry points so manual choices
- * are preserved until the next stream load or Mobile <-> Wi-Fi switch (without intercepting
- * automatic stream-start playback calls like `Liuz;->R`):
- * - Classic Live & VOD Theatre: `Lypt;->w2(Lxst;Ljava/lang/String;)V` (regs=8, ins=3 -> p2=v7)
+ * are preserved until the player closes or Mobile <-> Wi-Fi switches:
+ * - Classic Live: `Lpot;->b(Ljava/lang/Object;)V` (receives `Lnot` emitted by `Lgr10` on gear click)
+ * - Classic VOD & Clip: `Lypt;->w2(Lxst;Ljava/lang/String;)V` (regs=8, ins=3 -> p2=v7)
  * - Compose / Vertical Theatre: `Lmq70;->j2(Ljava/lang/String;)V` (regs=10, ins=2 -> p1=v9)
  */
 private fun BytecodePatchContext.hookManualQualitySelection() {
+    val potB = classDefByOrNull("Lpot;")?.let { cls ->
+        mutableClassDefBy(cls.type).methods.singleOrNull {
+            it.name == "b" &&
+                it.parameterTypes.size == 1 &&
+                it.parameterTypes[0].toString() == "Ljava/lang/Object;" &&
+                it.returnType == "V"
+        }
+    } ?: throw PatchException("Manual quality hook: Lpot;->b(Ljava/lang/Object;)V not found")
+    val qStringIdx = potB.instructions.indexOfFirst { insn ->
+        if (insn.opcode != Opcode.IGET_OBJECT) return@indexOfFirst false
+        val ref = (insn as? ReferenceInstruction)?.reference as? FieldReference ?: return@indexOfFirst false
+        ref.definingClass == "Ls280;" && ref.name == "a" && ref.type == "Ljava/lang/String;"
+    }
+    if (qStringIdx < 0) {
+        throw PatchException("Manual quality hook: Ls280;->a:Ljava/lang/String; read not found in Lpot;->b")
+    }
+    val qReg = (potB.instructions[qStringIdx] as TwoRegisterInstruction).registerA
+    potB.addInstructions(
+        qStringIdx + 1,
+        "invoke-static { v$qReg }, $NET_QUALITY_MGR->onUserManualQualitySelected(Ljava/lang/String;)V",
+    )
+
     val w2 = classDefByOrNull("Lypt;")?.let { cls ->
         mutableClassDefBy(cls.type).methods.singleOrNull {
             it.name == "w2" &&

@@ -106,6 +106,7 @@ public final class NetworkQualityManager {
     private static volatile String lastPortalAppliedKey;
     private static volatile boolean manualOverrideActive;
     private static volatile long lastManualSelectAtMs;
+    private static volatile int manualSelectSeq;
     private static volatile String desiredQuality;
     private static volatile long lastInternalApplyAtMs;
     private static volatile boolean manualAudioOnly;
@@ -384,34 +385,83 @@ public final class NetworkQualityManager {
     }
 
     /**
-     * Hooked from Twitch 31.3.1's manual quality pickers ({@code Liuz;->R}, {@code Lp090;->X0},
-     * {@code Lmq70;->j2}). Preserves the user's manual selection until the next stream load or
-     * Mobile <-> Wi-Fi network switch.
+     * Hooked from Twitch 31.3.1's manual quality pickers ({@code Lpot;->b} in Classic Live,
+     * {@code Lypt;->w2} in Classic VOD/Clip, {@code Lmq70;->j2} in Vertical/Compose).
+     * Defers expectation recording to {@code MAIN.post} so Twitch's synchronous {@code c2()}/{@code f()}
+     * checks still see the previous live quality, then verifies & enforces at 800ms / 2500ms if Twitch
+     * did not apply the user's pick.
      */
     public static void onUserManualQualitySelected(String qualityName) {
+        recordManualSelection(qualityName, true);
+    }
+
+    private static void recordManualSelection(String qualityName, boolean enforceNative) {
         if (Boolean.TRUE.equals(INTERNAL_QUALITY_APPLY.get())) return;
         if (NativeAudioModeController.isInternalModeSwitch()) return;
+        String trimmed = qualityName == null ? "" : qualityName.trim();
+        if (trimmed.isEmpty()) return;
+
         manualOverrideActive = true;
         pendingStreamStartApply = false;
+        pendingDesiredReapply = false;
+        pendingRnStreamStartApply = false;
         lastManualSelectAtMs = SystemClock.uptimeMillis();
-        Object activeIvs = resolveActiveNativeIvs();
-        if (qualityName != null) {
-            String trimmed = qualityName.trim();
-            String lower = trimmed.toLowerCase(Locale.ROOT);
-            boolean isAudio = lower.contains("audio");
-            manualAudioOnly = isAudio;
-            updateCachedAudioOnly(isAudio);
-            if (!trimmed.isEmpty()) {
-                desiredQuality = "auto".equalsIgnoreCase(trimmed) ? "auto" : trimmed;
+        final int seq = ++manualSelectSeq;
+        Log.i(TAG, "manual select: requested=" + qualityName + " prevDesired=" + desiredQuality);
+
+        final boolean isAuto = "auto".equalsIgnoreCase(trimmed);
+        final boolean isAudio = trimmed.toLowerCase(Locale.ROOT).contains("audio");
+        final String target = isAuto ? "auto" : trimmed;
+        manualAudioOnly = isAudio;
+        updateCachedAudioOnly(isAudio);
+        desiredQuality = target;
+
+        // Defer UI expectation recording until after Twitch's own selection handler completes.
+        MAIN.post(() -> {
+            if (seq != manualSelectSeq) return;
+            Object ivs = resolveActiveNativeIvs();
+            if (ivs != null) {
+                recordPendingExpectation(ivs, target, isAuto);
             }
-            if (activeIvs != null && !trimmed.isEmpty()) {
-                recordPendingExpectation(activeIvs, "auto".equalsIgnoreCase(trimmed) ? "auto" : trimmed, "auto".equalsIgnoreCase(trimmed));
-            }
-            syncTwitchQualityLabel(trimmed);
-        } else if (activeIvs != null) {
-            clearPendingExpectation(activeIvs);
+            syncTwitchQualityLabel(target);
+        });
+
+        if (!enforceNative || isAudio) return;
+        MAIN.postDelayed(() -> enforceManualSelection(seq, target, isAuto), 800L);
+        MAIN.postDelayed(() -> enforceManualSelection(seq, target, isAuto), 2500L);
+    }
+
+    /** Applies {@code desiredQuality} directly if Twitch failed to switch IVS after a manual pick. */
+    private static void enforceManualSelection(int seq, String target, boolean isAuto) {
+        if (seq != manualSelectSeq || !manualOverrideActive || manualAudioOnly) return;
+        if (!target.equalsIgnoreCase(desiredQuality)) return;
+        if (NativeAudioModeController.isNativeAudioOnlyActive()) return;
+        Object ivs = resolveActiveNativeIvs();
+        if (ivs == null) return;
+        boolean autoMode = Boolean.TRUE.equals(isAutoQualityEnabled(ivs));
+        Object cur = readCurrentQuality(ivs);
+        String live = cur == null ? "" : safeTrim(invokeString(cur, "getName"));
+        if (isAuto ? autoMode : (!autoMode && target.equalsIgnoreCase(live))) return;
+        if (!isAuto && !hasQualityNamed(ivs, target)) {
+            Log.w(TAG, "manual pick " + target + " is not an IVS quality name; not enforcing");
+            return;
         }
-        Log.i(TAG, "User manually selected quality=" + qualityName + "; preserving until next stream or network switch");
+        Log.w(TAG, "Twitch did not apply manual pick " + target + " (live=" + live + "); applying directly");
+        maintainDesiredQuality(lastNativeWrapper.get(), ivs, "manualEnforce");
+    }
+
+    private static boolean hasQualityNamed(Object ivs, String name) {
+        try {
+            Object qs = ivs.getClass().getMethod("getQualities").invoke(ivs);
+            if (qs instanceof Collection<?> c) {
+                for (Object q : c) {
+                    if (name.equalsIgnoreCase(safeTrim(invokeString(q, "getName")))) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     /**
@@ -610,7 +660,7 @@ public final class NetworkQualityManager {
             }
             return false;
         }
-        onUserManualQualitySelected(qualityName);
+        recordManualSelection(qualityName, false);
         return true;
     }
 
