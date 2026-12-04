@@ -124,8 +124,14 @@ public final class NativeAudioModeController {
             lastModeControllerRef = new WeakReference<>(lbtt);
         }
         if (xstMode != null) {
+            String prevMode = lastKnownModeName;
             String modeName = xstMode.toString();
             lastKnownModeName = modeName;
+            boolean wasAudio = "AUDIO_AND_CHAT".equals(prevMode)
+                    || "MINIMIZED_AUDIO_ONLY".equals(prevMode);
+            if (wasAudio && "VIDEO_AND_CHAT".equals(modeName)) {
+                try { NetworkQualityManager.onNativeAudioOnlyExited(); } catch (Throwable ignored) {}
+            }
             if ("VIDEO_AND_CHAT".equals(modeName)) {
                 boolean allowClear = isInternalModeSwitch()
                         || (SystemClock.uptimeMillis() >= pipToAudioHandoffUntilMs

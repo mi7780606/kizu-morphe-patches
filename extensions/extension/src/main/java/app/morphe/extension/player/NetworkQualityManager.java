@@ -107,6 +107,7 @@ public final class NetworkQualityManager {
     private static volatile boolean manualOverrideActive;
     private static volatile long lastManualSelectAtMs;
     private static volatile int manualSelectSeq;
+    private static volatile int audioExitSeq;
     private static volatile String desiredQuality;
     private static volatile long lastInternalApplyAtMs;
     private static volatile boolean manualAudioOnly;
@@ -377,6 +378,53 @@ public final class NetworkQualityManager {
         return q >= 0 ? url.substring(0, q) : url;
     }
 
+    /**
+     * Trigger 3: called when returning from native Audio-Only ({@code AUDIO_AND_CHAT} /
+     * {@code MINIMIZED_AUDIO_ONLY}) to {@code VIDEO_AND_CHAT}. Clears any temporary audio-only
+     * override and re-applies the active network preset across delayed retries in case Twitch
+     * restores Auto while resuming video.
+     */
+    public static void onNativeAudioOnlyExited() {
+        ensureInitialized();
+        manualAudioOnly = false;
+        updateCachedAudioOnly(false);
+        if (!isEnabled()) return;
+        manualOverrideActive = false;
+        manualSelectSeq++;
+        desiredQuality = null;
+        pendingDesiredReapply = false;
+        pendingStreamStartApply = true;
+        lastDispatchedNetwork = currentNetworkType();
+        final int seq = ++audioExitSeq;
+        MAIN.postDelayed(() -> applyAfterAudioExit(seq, 1, false), 300L);
+    }
+
+    private static void applyAfterAudioExit(int seq, int attempt, boolean appliedOnce) {
+        if (seq != audioExitSeq || !isEnabled() || manualOverrideActive) return;
+        if (NativeAudioModeController.isNativeAudioOnlyActive()) return;
+        String preset = presetFor(currentNetworkType());
+        boolean wantAuto = "auto".equals(preset);
+        Object ivs = resolveActiveNativeIvs();
+        boolean applied = appliedOnce;
+        if (ivs != null) {
+            boolean autoNow = Boolean.TRUE.equals(isAutoQualityEnabled(ivs));
+            Object cur = readCurrentQuality(ivs);
+            String live = cur == null ? "" : safeTrim(invokeString(cur, "getName"));
+            boolean matchesTarget = wantAuto
+                    ? autoNow
+                    : (!autoNow && desiredQuality != null && desiredQuality.equalsIgnoreCase(live));
+            if (appliedOnce && matchesTarget) return;
+            if (applyQualityToNativeAndIvs(lastNativeWrapper.get(), ivs, preset) != null) {
+                pendingStreamStartApply = false;
+                applied = true;
+            }
+        }
+        if (attempt < 5) {
+            final boolean next = applied;
+            MAIN.postDelayed(() -> applyAfterAudioExit(seq, attempt + 1, next), 800L);
+        }
+    }
+
     /** Registers Twitch's native player controller ({@code Lsl2;}) so its quality label ({@code Lsl2.v}) stays synced. */
     public static void registerNativeController(Object lsl2Controller) {
         if (lsl2Controller != null) {
@@ -397,7 +445,8 @@ public final class NetworkQualityManager {
 
     private static void recordManualSelection(String qualityName, boolean enforceNative) {
         if (Boolean.TRUE.equals(INTERNAL_QUALITY_APPLY.get())) return;
-        if (NativeAudioModeController.isInternalModeSwitch()) return;
+        if (NativeAudioModeController.isInternalModeSwitch()
+                && (qualityName == null || !qualityName.toLowerCase(Locale.ROOT).contains("audio"))) return;
         String trimmed = qualityName == null ? "" : qualityName.trim();
         if (trimmed.isEmpty()) return;
 
