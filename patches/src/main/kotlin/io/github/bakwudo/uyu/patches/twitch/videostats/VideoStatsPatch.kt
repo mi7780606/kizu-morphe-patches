@@ -82,7 +82,7 @@ internal val videoStatsPatch = bytecodePatch {
         }?.addInstructions(
             0,
             """
-            invoke-static { p0 }, Lapp/morphe/extension/videostats/VideoStatsRuntime;->resolveControllerQuality(Ljava/lang/Object;)Ljava/lang/String;
+            invoke-static/range { p0 .. p0 }, Lapp/morphe/extension/videostats/VideoStatsRuntime;->resolveControllerQuality(Ljava/lang/Object;)Ljava/lang/String;
             move-result-object v0
             return-object v0
             """.trimIndent(),

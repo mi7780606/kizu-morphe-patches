@@ -143,14 +143,22 @@ public final class BackgroundAudioService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         activeInstance = this;
         String action = intent == null ? ACTION_START : intent.getAction();
+        boolean launchedAsForeground = intent == null || ACTION_START.equals(action);
         if (ACTION_STOP.equals(action)) {
+            if (launchedAsForeground && !foregroundStarted) {
+                ensureMinimalForeground();
+            }
             BackgroundAudioPlayer.stopFromExternalControl();
             stopSelfCleanly();
             return START_NOT_STICKY;
         }
         if (ACTION_TOGGLE_PAUSE.equals(action)) {
             if (BackgroundAudioPlayer.isActive()) {
+                boolean wasPaused = BackgroundAudioPlayer.isPaused();
                 BackgroundAudioPlayer.togglePause();
+                if (wasPaused && !BackgroundAudioPlayer.isPaused()) {
+                    requestAudioFocus();
+                }
                 updateMediaSessionAndNotification();
             } else {
                 stopSelfCleanly();
@@ -158,12 +166,17 @@ public final class BackgroundAudioService extends Service {
             return START_NOT_STICKY;
         }
         if (!BackgroundAudioPlayer.isActive()) {
+            if (launchedAsForeground && !foregroundStarted) {
+                ensureMinimalForeground();
+            }
             abandonAudioFocus();
             stopSelfCleanly();
             return START_NOT_STICKY;
         }
 
-        requestAudioFocus();
+        if (ACTION_START.equals(action) && !BackgroundAudioPlayer.isPaused()) {
+            requestAudioFocus();
+        }
         updateMediaSessionAndNotification();
         return START_NOT_STICKY;
     }
@@ -209,6 +222,7 @@ public final class BackgroundAudioService extends Service {
             mediaSession.setCallback(new MediaSession.Callback() {
                 @Override
                 public void onPlay() {
+                    requestAudioFocus();
                     BackgroundAudioPlayer.setPaused(false);
                     updateMediaSessionAndNotification();
                 }
@@ -256,7 +270,17 @@ public final class BackgroundAudioService extends Service {
                             .setOnAudioFocusChangeListener(focusListener)
                             .build();
                 }
-                audioManager.requestAudioFocus(focusRequest);
+                int result = audioManager.requestAudioFocus(focusRequest);
+                if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    pausedByFocusLoss = false;
+                } else if (result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+                    pausedByFocusLoss = true;
+                    BackgroundAudioPlayer.setPaused(true);
+                } else {
+                    pausedByFocusLoss = false;
+                    Log.w(TAG, "AudioFocus request denied: result=" + result);
+                    BackgroundAudioPlayer.setPaused(true);
+                }
             }
         } catch (Throwable ignored) {}
     }
@@ -287,6 +311,30 @@ public final class BackgroundAudioService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    private void ensureMinimalForeground() {
+        Notification notif = buildNotification("Twitch", true);
+        startForegroundCompat(notif);
+    }
+
+    private void startForegroundCompat(Notification notif) {
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(NOTIF_ID, notif);
+            }
+            foregroundStarted = true;
+        } catch (Throwable t) {
+            Log.w(TAG, "startForeground(mediaPlayback) failed, falling back: " + t.getMessage());
+            try {
+                startForeground(NOTIF_ID, notif);
+                foregroundStarted = true;
+            } catch (Throwable t2) {
+                Log.w(TAG, "startForeground fallback failed: " + t2.getMessage());
+            }
+        }
+    }
+
     private void updateMediaSessionAndNotification() {
         String channel = BackgroundAudioPlayer.getActiveChannel();
         if (channel == null || channel.isEmpty()) channel = "Twitch";
@@ -312,22 +360,7 @@ public final class BackgroundAudioService extends Service {
 
         Notification notif = buildNotification(channel, paused);
         if (!foregroundStarted) {
-            try {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-                } else {
-                    startForeground(NOTIF_ID, notif);
-                }
-                foregroundStarted = true;
-            } catch (Throwable t) {
-                Log.w(TAG, "startForeground(mediaPlayback) failed, falling back: " + t.getMessage());
-                try {
-                    startForeground(NOTIF_ID, notif);
-                    foregroundStarted = true;
-                } catch (Throwable t2) {
-                    Log.w(TAG, "startForeground fallback failed: " + t2.getMessage());
-                }
-            }
+            startForegroundCompat(notif);
         } else {
             try {
                 NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);

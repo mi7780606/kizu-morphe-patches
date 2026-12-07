@@ -22,6 +22,7 @@ import io.github.bakwudo.uyu.patches.twitch.notifications.fixNotificationsPatch
 import io.github.bakwudo.uyu.patches.twitch.privacy.privacyPatch
 import io.github.bakwudo.uyu.patches.twitch.settings.settingsPatch
 import io.github.bakwudo.uyu.patches.twitch.theatre.nativeTheatrePatch
+import io.github.bakwudo.uyu.patches.twitch.videostats.videoStatsPatch
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
 
 @Suppress("unused")
@@ -50,6 +51,7 @@ val twitchEnhancementPatch = bytecodePatch(
         privacyPatch,
         playerGesturesResourcePatch,
         preventSwipeToPortraitPatch,
+        videoStatsPatch,
     )
     execute {
         applyDanmakuComments()

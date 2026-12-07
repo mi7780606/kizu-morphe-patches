@@ -123,7 +123,7 @@ public class UyuSettingsFragment extends PreferenceFragment {
 
     private void addSectionLinks(PreferenceScreen screen) {
         KizuExtraSettingsFragment.addLink(this, screen);
-        if (PatchStatus.autoClaimChannelPoints()) addSectionLink(screen, SECTION_GENERAL,
+        addSectionLink(screen, SECTION_GENERAL,
                 "ホームタブの初期表示、ストーリーズ非表示、チャンネルポイント自動獲得");
         if (PatchStatus.hidePromotions()) addSectionLink(screen, SECTION_APPEARANCE,
                 "サブスク・ビッツボタン、ギフトランキング、各種プロモーションの非表示");

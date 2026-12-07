@@ -94,7 +94,12 @@ public final class NativeAudioModeController {
     /** Hooked at entry of {@code Lqs30;->onDestroy()V} so stale presenters are never reused. */
     public static void unregisterTheatrePresenter(Object lqs30) {
         if (lqs30 != null && lastTheatrePresenterRef.get() == lqs30) {
+            Object modeCtrl = readField(lqs30, "B");
             lastTheatrePresenterRef = new WeakReference<>(null);
+            if (modeCtrl == null || lastModeControllerRef.get() == modeCtrl) {
+                lastModeControllerRef = new WeakReference<>(null);
+                lastKnownModeName = "";
+            }
             NetworkQualityManager.onPlayerClosed();
         }
     }
@@ -141,6 +146,8 @@ public final class NativeAudioModeController {
                     forceNativeBgAudioUntilMs = 0L;
                     pipToAudioHandoffUntilMs = 0L;
                     pendingReopenListeningStream = false;
+                    savedListeningPlayable = null;
+                    savedListeningChannelLogin = null;
                 }
             }
             notifyStateListeners();
@@ -334,6 +341,8 @@ public final class NativeAudioModeController {
         forceNativeBgAudioUntilMs = 0L;
         pipToAudioHandoffUntilMs = 0L;
         pendingReopenListeningStream = false;
+        savedListeningPlayable = null;
+        savedListeningChannelLogin = null;
         if (isNativeAudioOnlyActive()) {
             switchToNativeVideoMode(activity);
         }
@@ -377,6 +386,8 @@ public final class NativeAudioModeController {
             forceNativeBgAudioUntilMs = 0L;
             pipToAudioHandoffUntilMs = 0L;
             pendingReopenListeningStream = false;
+            savedListeningPlayable = null;
+            savedListeningChannelLogin = null;
             try {
                 Toast.makeText(act.getApplicationContext(),
                         "音声のみモードに切り替えできませんでした", Toast.LENGTH_SHORT).show();
@@ -467,6 +478,8 @@ public final class NativeAudioModeController {
 
         final Object savedPlayable = savedListeningPlayable;
         final String savedLogin = savedListeningChannelLogin;
+        savedListeningPlayable = null;
+        savedListeningChannelLogin = null;
 
         MAIN.postDelayed(() -> {
             if (activity.isFinishing() || activity.isDestroyed()) return;
@@ -571,6 +584,8 @@ public final class NativeAudioModeController {
             forceNativeBgAudioUntilMs = 0L;
             pipToAudioHandoffUntilMs = 0L;
             pendingReopenListeningStream = false;
+            savedListeningPlayable = null;
+            savedListeningChannelLogin = null;
 
             Object modeCtrl = resolveActiveModeController();
             Object legacyYpt = resolveMatchingLegacyPresenter(modeCtrl);
@@ -780,10 +795,7 @@ public final class NativeAudioModeController {
     private static void disableAutoPipImmediately(Activity activity) {
         if (activity == null || Build.VERSION.SDK_INT < 31) return;
         try {
-            PictureInPictureParams disabled = new PictureInPictureParams.Builder()
-                    .setAutoEnterEnabled(false)
-                    .build();
-            BackgroundAudioPlayer.applyDirectPipParams(activity, disabled);
+            BackgroundAudioPlayer.forceDisableAutoPip(activity);
         } catch (Throwable ignored) {}
     }
 

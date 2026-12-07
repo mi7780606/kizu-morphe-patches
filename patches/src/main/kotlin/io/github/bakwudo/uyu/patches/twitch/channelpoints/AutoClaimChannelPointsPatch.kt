@@ -6,6 +6,8 @@ import app.morphe.patcher.patch.bytecodePatch
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
+import io.github.bakwudo.uyu.patches.twitch.settings.setPatchIncluded
+import io.github.bakwudo.uyu.patches.twitch.settings.settingsPatch
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
 import io.github.bakwudo.uyu.patches.twitch.shared.sharedExtensionPatch
 
@@ -16,9 +18,10 @@ private const val CHANNEL_POINTS =
 
 internal val autoClaimChannelPointsPatch = bytecodePatch {
     compatibleWith(COMPATIBILITY_TWITCH)
-    dependsOn(sharedExtensionPatch)
+    dependsOn(sharedExtensionPatch, settingsPatch)
 
     execute {
+        setPatchIncluded("autoClaimChannelPoints")
         val classDef = classDefByOrNull(CHANNEL_CLASS)
             ?: throw PatchException("Kizu Channel Points: ChannelChatConnectionKey was not found.")
         val channelClass = mutableClassDefBy(classDef)

@@ -53,6 +53,7 @@ public final class PipControlsBridge {
     private static volatile boolean receiverRegistered;
     private static volatile long lastAugmentedActionsAtMs;
     private static volatile WeakReference<Activity> lastPipActivityRef = new WeakReference<>(null);
+    private static volatile PictureInPictureParams lastPipParams;
     private static volatile Icon cachedHeadphonesIcon;
     private static volatile Icon cachedPlayIcon;
     private static volatile Icon cachedPauseIcon;
@@ -82,6 +83,12 @@ public final class PipControlsBridge {
         if (activity != null) {
             lastPipActivityRef = new WeakReference<>(activity);
             ensureReceiverRegistered(activity);
+        }
+    }
+
+    public static void rememberParams(PictureInPictureParams params) {
+        if (params != null) {
+            lastPipParams = params;
         }
     }
 
@@ -151,6 +158,7 @@ public final class PipControlsBridge {
     public static PictureInPictureParams augmentEnterParams(Activity activity, PictureInPictureParams params) {
         if (Build.VERSION.SDK_INT < 26 || activity == null) return params;
         rememberActivity(activity);
+        rememberParams(params);
         if (BackgroundAudioPlayer.shouldSuppressSystemPip()) return params;
 
         boolean bypass = AdBypassOverlayPlayer.isActive();
@@ -169,9 +177,11 @@ public final class PipControlsBridge {
                     } else if (!containsAudioOnlyAction(merged)) {
                         merged.add(buildAudioOnlyAction(activity));
                     }
-                    return new PictureInPictureParams.Builder(params)
+                    PictureInPictureParams updated = new PictureInPictureParams.Builder(params)
                             .setActions(merged)
                             .build();
+                    rememberParams(updated);
+                    return updated;
                 }
             } catch (Throwable ignored) {}
         }
@@ -245,9 +255,12 @@ public final class PipControlsBridge {
     private static void applyPipActions(Activity activity, List<RemoteAction> actions) {
         if (Build.VERSION.SDK_INT < 26 || activity == null) return;
         try {
-            PictureInPictureParams params = new PictureInPictureParams.Builder()
-                    .setActions(actions)
-                    .build();
+            PictureInPictureParams base = lastPipParams;
+            PictureInPictureParams.Builder builder = (Build.VERSION.SDK_INT >= 33 && base != null)
+                    ? new PictureInPictureParams.Builder(base)
+                    : new PictureInPictureParams.Builder();
+            PictureInPictureParams params = builder.setActions(actions).build();
+            lastPipParams = params;
             BackgroundAudioPlayer.applyDirectPipParams(activity, params);
         } catch (Throwable t) {
             Log.w(TAG, "Failed to update PiP actions: " + t.getMessage());

@@ -79,6 +79,7 @@ public final class NetworkQualityManager {
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
     private static final CopyOnWriteArrayList<Runnable> AUDIO_ONLY_LISTENERS = new CopyOnWriteArrayList<>();
     private static final ConcurrentHashMap<Class<?>, Field> IVS_FIELD_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Boolean> IVS_PLAYER_TYPE_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Method> WRAPPER_QUALITY_METHOD_CACHE = new ConcurrentHashMap<>();
     private static final ThreadLocal<Boolean> INTERNAL_QUALITY_APPLY = new ThreadLocal<>();
     private static final Object EXPECTATION_LOCK = new Object();
@@ -341,6 +342,8 @@ public final class NetworkQualityManager {
     }
 
     private static void armPlayerOpenTrigger() {
+        audioExitGuardUntilMs = 0L;
+        audioExitSeq++;
         manualOverrideActive = false;
         manualAudioOnly = false;
         updateCachedAudioOnly(false);
@@ -353,6 +356,8 @@ public final class NetworkQualityManager {
     /** Called when Theatre player closes so the next open is treated as a fresh stream start. */
     public static void onPlayerClosed() {
         if (NativeAudioModeController.isInternalModeSwitch()) return;
+        audioExitGuardUntilMs = 0L;
+        audioExitSeq++;
         lastLoadedStreamKey = null;
         lastRnLoadedUrl = null;
         manualOverrideActive = false;
@@ -409,24 +414,34 @@ public final class NetworkQualityManager {
         boolean applied = appliedOnce;
         if (!NativeAudioModeController.isNativeAudioOnlyActive()) {
             String preset = presetFor(currentNetworkType());
-            boolean wantAuto = "auto".equals(preset);
+            if ("audio_only".equals(preset)) {
+                return;
+            }
             Object ivs = resolveActiveNativeIvs();
             if (ivs != null) {
-                boolean autoNow = Boolean.TRUE.equals(isAutoQualityEnabled(ivs));
-                Object cur = readCurrentQuality(ivs);
-                String live = cur == null ? "" : safeTrim(invokeString(cur, "getName"));
-                boolean matchesTarget = wantAuto
-                        ? autoNow
-                        : (!autoNow && desiredQuality != null && desiredQuality.equalsIgnoreCase(live));
-                // 未適用か、Twitch に自動／別画質へ戻された時だけ適用する
-                if (!appliedOnce || !matchesTarget) {
-                    manualOverrideActive = false;
-                    String r = applyQualityToNativeAndIvs(lastNativeWrapper.get(), ivs, preset);
-                    Log.i(TAG, "audio-only exit apply: preset=" + preset
-                            + " autoNow=" + autoNow + " live=" + live + " result=" + r);
-                    if (r != null) {
-                        pendingStreamStartApply = false;
-                        applied = true;
+                String state = readIvsState(ivs);
+                if (!"IDLE".equals(state) && !"ENDED".equals(state)) {
+                    reconcilePendingExpectation(ivs);
+                    if (getActivePendingExpectation(ivs) == null) {
+                        boolean wantAuto = "auto".equals(preset);
+                        boolean autoNow = Boolean.TRUE.equals(isAutoQualityEnabled(ivs));
+                        Object cur = readCurrentQuality(ivs);
+                        String live = cur == null ? "" : safeTrim(invokeString(cur, "getName"));
+                        boolean matchesTarget = wantAuto
+                                ? autoNow
+                                : (!autoNow && desiredQuality != null && desiredQuality.equalsIgnoreCase(live));
+                        // 未適用か、Twitch に自動／別画質へ戻された時だけ適用する
+                        if (!appliedOnce || !matchesTarget) {
+                            manualOverrideActive = false;
+                            String r = applyQualityToNativeAndIvs(lastNativeWrapper.get(), ivs, preset);
+                            Log.i(TAG, "audio-only exit apply: preset=" + preset
+                                    + " state=" + state + " autoNow=" + autoNow
+                                    + " live=" + live + " result=" + r);
+                            if (r != null) {
+                                pendingStreamStartApply = false;
+                                applied = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1087,7 +1102,7 @@ public final class NetworkQualityManager {
 
     private static Object extractIvsFromCandidate(Object skaOrIvs) {
         if (skaOrIvs == null) return null;
-        if (skaOrIvs.getClass().getName().startsWith(IVS_PKG)) {
+        if (isIvsPlayerInstance(skaOrIvs)) {
             return skaOrIvs;
         }
         Object direct = readIvsField(skaOrIvs);
@@ -1603,7 +1618,7 @@ public final class NetworkQualityManager {
 
     private static ResolvedNative resolveNativeIvs(Object candidate) {
         if (candidate == null) return null;
-        if (candidate.getClass().getName().startsWith(IVS_PKG)) {
+        if (isIvsPlayerInstance(candidate)) {
             return new ResolvedNative(null, candidate);
         }
         // Depth 1: candidate is Twitch's IVS wrapper holding a MediaPlayer field directly.
@@ -1650,7 +1665,7 @@ public final class NetworkQualityManager {
             for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
                 for (Field f : c.getDeclaredFields()) {
                     if (Modifier.isStatic(f.getModifiers())) continue;
-                    if (f.getType().getName().startsWith(IVS_PKG)) {
+                    if (isIvsPlayerType(f.getType())) {
                         f.setAccessible(true);
                         IVS_FIELD_CACHE.put(cls, f);
                         return f.get(owner);
@@ -1659,6 +1674,25 @@ public final class NetworkQualityManager {
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    private static boolean isIvsPlayerInstance(Object obj) {
+        return obj != null && isIvsPlayerType(obj.getClass());
+    }
+
+    private static boolean isIvsPlayerType(Class<?> cls) {
+        if (cls == null || cls.isPrimitive() || cls.isEnum()) return false;
+        Boolean cached = IVS_PLAYER_TYPE_CACHE.get(cls);
+        if (cached != null) return cached;
+        String name = cls.getName();
+        boolean result = (IVS_PKG + "Player").equals(name)
+                || (IVS_PKG + "MediaPlayer").equals(name);
+        if (!result && !name.startsWith("java.") && !name.startsWith("android.")) {
+            result = findMethod(cls, "getQualities") != null
+                    && findSingleArgMethod(cls, "setQuality") != null;
+        }
+        IVS_PLAYER_TYPE_CACHE.put(cls, result);
+        return result;
     }
 
     private static int parseHeightPreset(String preset) {
@@ -1743,6 +1777,8 @@ public final class NetworkQualityManager {
         NetworkType detected = detectNetworkType(ctx);
         if (detected == lastDispatchedNetwork) return;
         lastDispatchedNetwork = detected;
+        audioExitGuardUntilMs = 0L;
+        audioExitSeq++;
         if (!isEnabled()) return;
 
         manualOverrideActive = false;

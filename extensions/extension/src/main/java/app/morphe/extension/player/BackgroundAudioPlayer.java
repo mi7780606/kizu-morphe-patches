@@ -36,6 +36,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import app.morphe.extension.KizuRuntime;
 import app.morphe.extension.Utils;
@@ -72,7 +73,7 @@ public final class BackgroundAudioPlayer {
     private static volatile boolean paused;
     private static volatile boolean ducked;
     private static volatile String activeChannel;
-    private static volatile int sessionGen;
+    private static final AtomicInteger sessionGen = new AtomicInteger();
 
     // Headless audio-only IVS player handles (no Surface attached).
     private static Object ivsPlayer;
@@ -207,12 +208,15 @@ public final class BackgroundAudioPlayer {
         hostActivityRef = new WeakReference<>(activity);
         PipControlsBridge.rememberActivity(activity);
         boolean suppress = shouldSuppressSystemPip();
-        if (!suppress && params != null && Build.VERSION.SDK_INT >= 31) {
-            try {
-                if (params.isAutoEnterEnabled()) {
-                    lastAutoEnterPipParams = params;
-                }
-            } catch (Throwable ignored) {}
+        if (!suppress && params != null) {
+            PipControlsBridge.rememberParams(params);
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    if (params.isAutoEnterEnabled()) {
+                        lastAutoEnterPipParams = params;
+                    }
+                } catch (Throwable ignored) {}
+            }
         }
         if (Boolean.TRUE.equals(IN_PIP_CALL.get())) return;
         IN_PIP_CALL.set(Boolean.TRUE);
@@ -247,8 +251,16 @@ public final class BackgroundAudioPlayer {
         }
     }
 
+    /**
+     * Bypasses {@link #shouldSuppressSystemPip()} to forcibly disable auto-enter PiP on
+     * {@code activity} (used when switching from PiP into native Audio-Only).
+     */
+    static void forceDisableAutoPip(Activity activity) {
+        disableAutoPipOnActivity(activity);
+    }
+
     private static void disableAutoPipOnActivity(Activity activity) {
-        if (activity == null || Build.VERSION.SDK_INT < 31) return;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed() || Build.VERSION.SDK_INT < 31) return;
         if (Boolean.TRUE.equals(IN_PIP_CALL.get())) return;
         IN_PIP_CALL.set(Boolean.TRUE);
         try {
@@ -357,7 +369,7 @@ public final class BackgroundAudioPlayer {
         if (baseCtx == null) return false;
         final Context appCtx = baseCtx.getApplicationContext();
 
-        final int gen = ++sessionGen;
+        final int gen = sessionGen.incrementAndGet();
         // Close any active Multi-Stream Sub-PiP / Multi-View first so audio & UI never collide.
         try { MultiStreamManager.closeAllForAudioOnly(); } catch (Throwable ignored) {}
 
@@ -463,7 +475,7 @@ public final class BackgroundAudioPlayer {
         // Clear state & suppression bit synchronously BEFORE posting UI/player work so in-flight
         // channel switches (onNativeStreamChanged) never see stale suppression.
         boolean wasActive = active || ivsPlayer != null || fallbackPlayer != null;
-        sessionGen++;
+        final int stopGen = sessionGen.incrementAndGet();
         active = false;
         paused = false;
         ducked = false;
@@ -478,6 +490,7 @@ public final class BackgroundAudioPlayer {
         }
 
         Runnable finishStop = () -> {
+            if (sessionGen.get() != stopGen) return;
             releaseAudioPlayers();
             removeCurtain();
             // Synchronously release AudioFocus & foreground service BEFORE resuming native player!
@@ -512,7 +525,7 @@ public final class BackgroundAudioPlayer {
             }
             final Uri resolved = audioUri;
             MAIN.post(() -> {
-                if (!active || gen != sessionGen) return;
+                if (!active || gen != sessionGen.get()) return;
                 if (resolved == null) {
                     updateCurtainStatus("音声ストリームを取得できませんでした");
                     return;
@@ -524,7 +537,7 @@ public final class BackgroundAudioPlayer {
 
     private static void startHeadlessPlayback(Context appCtx, Uri playUri, int gen) {
         releaseAudioPlayers();
-        if (!active || gen != sessionGen) return;
+        if (!active || gen != sessionGen.get()) return;
 
         audioQualityLocked = false;
         hasStartedPlaying = false;
@@ -595,15 +608,16 @@ public final class BackgroundAudioPlayer {
     }
 
     private static void startAndroidMediaPlayer(Context appCtx, Uri uri, int gen) {
+        MediaPlayer mp = null;
         try {
-            MediaPlayer mp = new MediaPlayer();
+            mp = new MediaPlayer();
             mp.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                     .build());
             mp.setDataSource(appCtx, uri);
             mp.setOnPreparedListener(player -> {
-                if (!active || gen != sessionGen) {
+                if (!active || gen != sessionGen.get()) {
                     try { player.release(); } catch (Throwable ignored) {}
                     return;
                 }
@@ -614,13 +628,16 @@ public final class BackgroundAudioPlayer {
                 BackgroundAudioService.refreshNotification(appCtx);
             });
             mp.setOnErrorListener((player, what, extra) -> {
-                if (!active || gen != sessionGen) return true;
+                if (!active || gen != sessionGen.get()) return true;
                 maybeRetryStream(appCtx, gen);
                 return true;
             });
             mp.prepareAsync();
             fallbackPlayer = mp;
         } catch (Throwable t) {
+            if (mp != null) {
+                try { mp.release(); } catch (Throwable ignored) {}
+            }
             Log.w(TAG, "Android MediaPlayer audio-only failed: " + t.getMessage());
             updateCurtainStatus("音声再生エラー");
         }
@@ -652,21 +669,21 @@ public final class BackgroundAudioPlayer {
             } else if ("BUFFERING".equals(state)) {
                 if (!hasStartedPlaying && SystemClock.uptimeMillis() - loadStartedAtMs > 15_000L) {
                     Context ctx = Utils.getContext();
-                    if (ctx != null) maybeRetryStream(ctx.getApplicationContext(), sessionGen);
+                    if (ctx != null) maybeRetryStream(ctx.getApplicationContext(), sessionGen.get());
                     return;
                 }
                 schedulePoll(POLL_FAST_MS);
             } else if ("ENDED".equals(state)) {
                 Context ctx = Utils.getContext();
                 if (ctx != null && retryCount < MAX_AUTO_RETRIES) {
-                    maybeRetryStream(ctx.getApplicationContext(), sessionGen);
+                    maybeRetryStream(ctx.getApplicationContext(), sessionGen.get());
                 } else {
                     updateCurtainStatus("配信が終了したか切断されました（タップで再接続）");
                 }
             } else {
                 if (!hasStartedPlaying && SystemClock.uptimeMillis() - loadStartedAtMs > 15_000L) {
                     Context ctx = Utils.getContext();
-                    if (ctx != null) maybeRetryStream(ctx.getApplicationContext(), sessionGen);
+                    if (ctx != null) maybeRetryStream(ctx.getApplicationContext(), sessionGen.get());
                     return;
                 }
                 schedulePoll(POLL_FAST_MS);
@@ -677,7 +694,7 @@ public final class BackgroundAudioPlayer {
     }
 
     private static void maybeRetryStream(Context appCtx, int gen) {
-        if (!active || gen != sessionGen || activeChannel == null) return;
+        if (!active || gen != sessionGen.get() || activeChannel == null) return;
         if (retryCount >= MAX_AUTO_RETRIES) {
             updateCurtainStatus("接続が不安定です（タップで再接続）");
             return;
@@ -687,7 +704,7 @@ public final class BackgroundAudioPlayer {
         String ch = activeChannel;
         updateCurtainStatus("再接続中... (" + retryCount + "/" + MAX_AUTO_RETRIES + ")");
         MAIN.postDelayed(() -> {
-            if (active && gen == sessionGen) {
+            if (active && gen == sessionGen.get()) {
                 loadAudioStream(appCtx, ch, gen);
             }
         }, delay);
@@ -809,7 +826,7 @@ public final class BackgroundAudioPlayer {
             if (c != null) {
                 retryCount = 0;
                 updateCurtainStatus("再接続中...");
-                loadAudioStream(c.getApplicationContext(), activeChannel, sessionGen);
+                loadAudioStream(c.getApplicationContext(), activeChannel, sessionGen.get());
             }
         });
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
