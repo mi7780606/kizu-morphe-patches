@@ -199,6 +199,16 @@ public final class Settings {
             new BooleanSetting("hide_featured_clips", true);
     public static final BooleanSetting FORCE_SEARCH_BUTTON =
             new BooleanSetting("force_search_button", true);
+    public static final BooleanSetting HIDE_UPCOMING_STREAMS =
+            new BooleanSetting("hide_upcoming_streams", true);
+    public static final BooleanSetting HIDE_GAME_SECTION =
+            new BooleanSetting("hide_game_section", true);
+    public static final BooleanSetting HIDE_HOME_LEADERBOARDS =
+            new BooleanSetting("hide_home_leaderboards", true);
+    public static final BooleanSetting FULL_FOLLOWED_CARDS =
+            new BooleanSetting("full_followed_cards", true);
+    public static final BooleanSetting DISABLE_LINK_DISCLAIMER =
+            new BooleanSetting("disable_link_disclaimer", true);
 
     // Privacy.
     public static final BooleanSetting DISABLE_COMSCORE =

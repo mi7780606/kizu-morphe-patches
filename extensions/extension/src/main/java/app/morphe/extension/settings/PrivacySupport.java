@@ -8,12 +8,17 @@ public final class PrivacySupport {
     }
 
     public static void beforeCrashReport() {
-        if (!Settings.DISABLE_BUGSNAG.get()) return;
+        boolean disable = Settings.DISABLE_BUGSNAG.get();
         try {
             Class<?> clazz = Class.forName("com.google.firebase.crashlytics.FirebaseCrashlytics");
             Object instance = clazz.getMethod("getInstance").invoke(null);
             clazz.getMethod("setCrashlyticsCollectionEnabled", boolean.class)
-                    .invoke(instance, false);
+                    .invoke(instance, !disable);
+            if (disable) {
+                try {
+                    clazz.getMethod("deleteUnsentReports").invoke(instance);
+                } catch (Throwable ignored) {}
+            }
         } catch (Throwable ignored) {}
     }
 

@@ -77,24 +77,32 @@ fun BytecodePatchContext.replaceMethodBody(
     val stubClass = mutableClassDefBy(classType)
     val stub = stubClass.methods.singleOrNull { it.name == methodName }
         ?: throw PatchException("$classType->$methodName not found.")
+    val minRegisters = stub.parameterTypes.fold(if (AccessFlags.STATIC.isSet(stub.accessFlags)) 0 else 1) { count, type ->
+        count + if (type.toString() == "J" || type.toString() == "D") 2 else 1
+    }
+    if (registerCount < minRegisters) {
+        throw PatchException("$classType->$methodName requires at least $minRegisters registers, got $registerCount.")
+    }
+    val replacement = ImmutableMethod(
+        stub.definingClass,
+        stub.name,
+        stub.parameters,
+        stub.returnType,
+        stub.accessFlags,
+        stub.annotations,
+        stub.hiddenApiRestrictions,
+        MutableMethodImplementation(registerCount),
+    ).toMutable().apply { addInstructionsWithLabels(0, smaliInstructions) }
     stubClass.methods.remove(stub)
-    stubClass.methods.add(
-        ImmutableMethod(
-            stub.definingClass,
-            stub.name,
-            stub.parameters,
-            stub.returnType,
-            stub.accessFlags,
-            null,
-            null,
-            MutableMethodImplementation(registerCount),
-        ).toMutable().apply { addInstructionsWithLabels(0, smaliInstructions) },
-    )
+    stubClass.methods.add(replacement)
 }
 
 /** The register of `this` (p0) in an instance method. */
 val Method.thisRegister: Int
     get() {
+        if (AccessFlags.STATIC.isSet(accessFlags)) {
+            throw PatchException("$definingClass->$name is static and has no `this` register.")
+        }
         val parameterRegisters = parameterTypes.fold(1) { count, type ->
             count + if (type.toString() == "J" || type.toString() == "D") 2 else 1
         }

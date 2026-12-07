@@ -22,6 +22,7 @@ import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITC
 import io.github.bakwudo.uyu.patches.twitch.shared.EXTENSION_PACKAGE
 import io.github.bakwudo.uyu.patches.twitch.shared.sharedExtensionPatch
 import io.github.bakwudo.uyu.patches.util.addInstructionsAtControlFlowLabel
+import io.github.bakwudo.uyu.patches.util.thisRegister
 import org.w3c.dom.Element
 
 private const val OPTIONS_SUPPORT = "$EXTENSION_PACKAGE/appearance/PlayerOptionsMenuSupport;"
@@ -312,18 +313,23 @@ private fun BytecodePatchContext.hookRnPlayerAutoQuality() {
 
     rnClass.methods.singleOrNull {
         it.name == "setAutoQuality" && it.parameterTypes.isEmpty() && it.returnType == "V"
-    }?.addInstructionsWithLabels(
-        0,
-        """
-        const-string v1, "auto"
-        invoke-static { p0, v1 }, $NET_QUALITY_MGR->shouldAllowRnQualityCommand(Ljava/lang/Object;Ljava/lang/String;)Z
-        move-result v0
-        if-nez v0, :kizu_rn_allow_auto
-        return-void
-        :kizu_rn_allow_auto
-        nop
-        """.trimIndent(),
-    )
+    }?.let { method ->
+        if (method.thisRegister < 1 || method.thisRegister > 15) {
+            throw PatchException("RN auto-quality hook: setAutoQuality has invalid local count (${method.thisRegister}).")
+        }
+        method.addInstructionsWithLabels(
+            0,
+            """
+            const-string v0, "auto"
+            invoke-static { p0, v0 }, $NET_QUALITY_MGR->shouldAllowRnQualityCommand(Ljava/lang/Object;Ljava/lang/String;)Z
+            move-result v0
+            if-nez v0, :kizu_rn_allow_auto
+            return-void
+            :kizu_rn_allow_auto
+            nop
+            """.trimIndent(),
+        )
+    }
 
     // 4. handleQualityChanged$lambda$0(TwitchIVSPlayerView)V (verified .registers 2, ins=1: p0=v1):
     //    reconcile pending async quality expectation and clear lastEmittedQualitiesKey before
@@ -636,9 +642,17 @@ private fun BytecodePatchContext.hookPipRemoteActions() {
                     ref.name == "setActions"
             }
             if (setActionsIdx >= 0) {
-                val listReg = (updateActions.instructions[setActionsIdx] as FiveRegisterInstruction).registerD
-                val scratchReg = if (listReg != 1) 1 else 2
-                updateActions.addInstructions(
+                val setActionsInsn = updateActions.instructions[setActionsIdx] as FiveRegisterInstruction
+                val builderReg = setActionsInsn.registerC
+                val listReg = setActionsInsn.registerD
+                val locals = updateActions.thisRegister
+                if (locals > 15) {
+                    throw PatchException("PiP actions hook: Ldyq;->e p0 register ($locals) exceeds 4-bit limit.")
+                }
+                val scratchReg = (1 until minOf(locals, 16)).firstOrNull { it != builderReg && it != listReg }
+                    ?: (0 until minOf(locals, 16)).firstOrNull { it != builderReg && it != listReg }
+                    ?: throw PatchException("PiP actions hook: no safe scratch register in Ldyq;->e.")
+                updateActions.addInstructionsAtControlFlowLabel(
                     setActionsIdx,
                     """
                     iget-object v$scratchReg, p0, Ldyq;->a:${actField.type}
@@ -664,9 +678,9 @@ private fun BytecodePatchContext.hookPipRemoteActions() {
             }
             retIndices.asReversed().forEach { retIdx ->
                 val retReg = (rnActions.instructions[retIdx] as OneRegisterInstruction).registerA
-                rnActions.addInstructions(
+                rnActions.addInstructionsAtControlFlowLabel(
                     retIdx,
-                    "invoke-static { v$retReg }, $PIP_CONTROLS_BRIDGE->augmentRnPipActions(Ljava/util/ArrayList;)V",
+                    "invoke-static/range { v$retReg .. v$retReg }, $PIP_CONTROLS_BRIDGE->augmentRnPipActions(Ljava/util/ArrayList;)V",
                 )
             }
         }

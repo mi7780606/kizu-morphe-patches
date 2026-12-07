@@ -10,6 +10,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import io.github.bakwudo.uyu.patches.twitch.settings.settingsPatch
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
+import io.github.bakwudo.uyu.patches.util.thisRegister
 
 private const val SUPPORT_CLASS = "Lapp/morphe/extension/player/GestureSettingsSupport;"
 private const val DRAGGABLE_LAYOUT_CLASS =
@@ -84,6 +85,11 @@ internal val preventSwipeToPortraitPatch = bytecodePatch {
                 "Twitch swipe guard: DraggableConstraintLayout.onInterceptTouchEvent() no longer matches the verified 31.3.1 parent handler.",
             )
         }
+        if (parentIntercept.thisRegister < 1) {
+            throw PatchException(
+                "Twitch swipe guard: DraggableConstraintLayout.onInterceptTouchEvent() has no free local register.",
+            )
+        }
         val firstParentInstruction = parentIntercept.instructions.firstOrNull()
             ?: throw PatchException(
                 "Twitch swipe guard: parent interception method has no executable instructions.",
@@ -94,7 +100,8 @@ internal val preventSwipeToPortraitPatch = bytecodePatch {
         parentIntercept.addInstructionsWithLabels(
             0,
             """
-                instance-of v0, p0, $CONTAINER_CLASS
+                move-object/from16 v0, p0
+                instance-of v0, v0, $CONTAINER_CLASS
                 if-eqz v0, :kizu_continue_native_parent_interception
                 invoke-static/range { p0 .. p0 }, $SUPPORT_CLASS->shouldSuppressNativeLandscapeSwipe(Landroid/view/View;)Z
                 move-result v0
@@ -131,6 +138,11 @@ internal val preventSwipeToPortraitPatch = bytecodePatch {
         // Return false from the parent's interception decision only while Kizu's
         // Prevent Swipe-to-Portrait Collapse setting is ON and the app is landscape.
         // This lets the child player receive swipes for Kizu's brightness/volume controls.
+        if (decision.thisRegister < 1) {
+            throw PatchException(
+                "Twitch swipe guard: ConstraintTheatreContainerView.p() has no free local register.",
+            )
+        }
         val firstDecisionInstruction = decision.instructions.firstOrNull()
             ?: throw PatchException(
                 "Twitch swipe guard: ConstraintTheatreContainerView.p() has no executable instructions.",
@@ -180,6 +192,11 @@ internal val preventSwipeToPortraitPatch = bytecodePatch {
 
         // If the outer container itself becomes the touch target (rather than a player child),
         // consume those events without forwarding them into Twitch's native drag helper.
+        if (touch.thisRegister < 1) {
+            throw PatchException(
+                "Twitch swipe guard: ConstraintTheatreContainerView.onTouchEvent() has no free local register.",
+            )
+        }
         val firstTouchInstruction = touch.instructions.firstOrNull()
             ?: throw PatchException(
                 "Twitch swipe guard: ConstraintTheatreContainerView.onTouchEvent() has no executable instructions.",

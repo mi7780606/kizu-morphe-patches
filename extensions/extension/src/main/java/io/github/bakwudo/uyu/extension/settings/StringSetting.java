@@ -1,43 +1,32 @@
 package io.github.bakwudo.uyu.extension.settings;
 
-import android.content.SharedPreferences;
-
-public final class StringSetting extends Setting<String> {
-    private volatile boolean loaded;
-    private volatile String cached;
+/**
+ * Compatibility wrapper sharing canonical state and cache with {@link app.morphe.extension.settings.StringSetting}.
+ */
+public final class StringSetting extends app.morphe.extension.settings.StringSetting {
+    private final app.morphe.extension.settings.StringSetting delegate;
 
     public StringSetting(String key, String defaultValue) {
         super(key, defaultValue);
-        this.cached = defaultValue;
+        this.delegate = null;
+    }
+
+    StringSetting(app.morphe.extension.settings.StringSetting delegate) {
+        super(delegate.key, delegate.defaultValue, false);
+        this.delegate = delegate;
     }
 
     @Override
     public String get() {
-        if (loaded) return cached;
-        SharedPreferences preferences = preferences();
-        if (preferences == null) return defaultValue;
-        String value;
-        try {
-            value = preferences.getString(key, defaultValue);
-        } catch (ClassCastException ex) {
-            value = defaultValue;
-        }
-        cached = value;
-        loaded = true;
-        return value;
+        return delegate != null ? delegate.get() : super.get();
     }
 
     @Override
     public void save(String value) {
-        cached = value;
-        SharedPreferences preferences = preferences();
-        if (preferences == null) return;
-        loaded = true;
-        preferences.edit().putString(key, value).apply();
-    }
-
-    @Override
-    protected void invalidate() {
-        loaded = false;
+        if (delegate != null) {
+            delegate.save(value);
+        } else {
+            super.save(value);
+        }
     }
 }

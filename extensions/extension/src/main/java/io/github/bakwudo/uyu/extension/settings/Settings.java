@@ -1,179 +1,187 @@
 package io.github.bakwudo.uyu.extension.settings;
 
 /**
- * Runtime settings for the custom Twitch Morphe bundle.
- *
- * The original uyu settings that are still referenced by uyu's built-in patches are retained
- * for binary/source compatibility. Features that are not part of this custom bundle default to
- * off so the visible settings surface only reflects the selected feature set.
+ * Compatibility facade delegating every setting to {@link app.morphe.extension.settings.Settings}
+ * so defaults and in-memory caches stay strictly unified across both packages.
  */
 public final class Settings {
+    private static BooleanSetting wrap(app.morphe.extension.settings.BooleanSetting s) {
+        return new BooleanSetting(s);
+    }
+
+    private static IntSetting wrap(app.morphe.extension.settings.IntSetting s) {
+        return new IntSetting(s);
+    }
+
+    private static StringSetting wrap(app.morphe.extension.settings.StringSetting s) {
+        return new StringSetting(s);
+    }
+
     // Original uyu compatibility settings.
     public static final BooleanSetting AUTO_CLAIM_CHANNEL_POINTS =
-            new BooleanSetting("auto_claim_channel_points", false);
+            wrap(app.morphe.extension.settings.Settings.AUTO_CLAIM_CHANNEL_POINTS);
 
     public static final BooleanSetting HIDE_SUBSCRIBE_BUTTONS =
-            new BooleanSetting("hide_subscribe_buttons", false);
+            wrap(app.morphe.extension.settings.Settings.HIDE_SUBSCRIBE_BUTTONS);
     /** Selected for this bundle and exposed under Chat. */
     public static final BooleanSetting HIDE_CHAT_BITS_BUTTON =
-            new BooleanSetting("hide_chat_bits_button", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_CHAT_BITS_BUTTON);
     public static final BooleanSetting HIDE_GIFT_LEADERBOARD =
-            new BooleanSetting("hide_gift_leaderboard", false);
+            wrap(app.morphe.extension.settings.Settings.HIDE_GIFT_LEADERBOARD);
     public static final BooleanSetting HIDE_SUBSCRIPTION_PROMOTIONS =
-            new BooleanSetting("hide_subscription_promotions", false);
+            wrap(app.morphe.extension.settings.Settings.HIDE_SUBSCRIPTION_PROMOTIONS);
     public static final BooleanSetting HIDE_TURBO_UPSELL =
-            new BooleanSetting("hide_turbo_upsell", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_TURBO_UPSELL);
 
     public static final BooleanSetting DANMAKU_ENABLED =
-            new BooleanSetting("danmaku_enabled", false);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_ENABLED);
     public static final BooleanSetting DANMAKU_PORTRAIT =
-            new BooleanSetting("danmaku_portrait", false);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_PORTRAIT);
     public static final BooleanSetting DANMAKU_MINI_PLAYER =
-            new BooleanSetting("danmaku_mini_player", false);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_MINI_PLAYER);
     public static final BooleanSetting DANMAKU_PICTURE_IN_PICTURE =
-            new BooleanSetting("danmaku_picture_in_picture", false);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_PICTURE_IN_PICTURE);
     public static final BooleanSetting DANMAKU_HIDE_LANDSCAPE_CHAT =
-            new BooleanSetting("danmaku_hide_landscape_chat", false);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_HIDE_LANDSCAPE_CHAT);
     public static final IntSetting DANMAKU_ROWS =
-            new IntSetting("danmaku_rows", 13, 5, 30);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_ROWS);
     public static final IntSetting DANMAKU_AREA =
-            new IntSetting("danmaku_area", 100, 10, 100);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_AREA);
     public static final IntSetting DANMAKU_DURATION =
-            new IntSetting("danmaku_duration", 4000, 2000, 10000);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_DURATION);
     public static final IntSetting DANMAKU_MAX_COMMENTS =
-            new IntSetting("danmaku_max_comments", 40, 10, 200);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_MAX_COMMENTS);
     public static final StringSetting DANMAKU_FONT =
-            new StringSetting("danmaku_font", "");
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_FONT);
     public static final IntSetting DANMAKU_FONT_WEIGHT =
-            new IntSetting("danmaku_font_weight", 700, 100, 900);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_FONT_WEIGHT);
     public static final IntSetting DANMAKU_TEXT_COLOR =
-            new IntSetting("danmaku_text_color", 0xFFFFFFFF);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_TEXT_COLOR);
     public static final IntSetting DANMAKU_OUTLINE_COLOR =
-            new IntSetting("danmaku_outline_color", 0x66000000);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_OUTLINE_COLOR);
     public static final IntSetting DANMAKU_OUTLINE_WIDTH =
-            new IntSetting("danmaku_outline_width", 10, 0, 30);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_OUTLINE_WIDTH);
     public static final IntSetting DANMAKU_OPACITY =
-            new IntSetting("danmaku_opacity", 100, 0, 100);
+            wrap(app.morphe.extension.settings.Settings.DANMAKU_OPACITY);
 
     // Ads.
     public static final BooleanSetting BLOCK_ADS =
-            new BooleanSetting("block_ads", true);
+            wrap(app.morphe.extension.settings.Settings.BLOCK_ADS);
     /** Empty means device-side blocking only. {channel} is replaced by the channel name. */
     public static final StringSetting ADS_PROXY_URL =
-            new StringSetting("ads_proxy_url", "");
+            wrap(app.morphe.extension.settings.Settings.ADS_PROXY_URL);
 
     // Emotes.
     /** Master switch for all third-party emote providers (7TV, BTTV and FFZ). */
     public static final BooleanSetting EMOTES_THIRD_PARTY =
-            new BooleanSetting("emotes_third_party", true);
+            wrap(app.morphe.extension.settings.Settings.EMOTES_THIRD_PARTY);
     public static final BooleanSetting EMOTES_7TV =
-            new BooleanSetting("emotes_7tv", true);
+            wrap(app.morphe.extension.settings.Settings.EMOTES_7TV);
     public static final BooleanSetting EMOTES_BTTV =
-            new BooleanSetting("emotes_bttv", true);
+            wrap(app.morphe.extension.settings.Settings.EMOTES_BTTV);
     public static final BooleanSetting EMOTES_FFZ =
-            new BooleanSetting("emotes_ffz", true);
+            wrap(app.morphe.extension.settings.Settings.EMOTES_FFZ);
     public static final BooleanSetting EMOTES_ANIMATED =
-            new BooleanSetting("emotes_animated", true);
+            wrap(app.morphe.extension.settings.Settings.EMOTES_ANIMATED);
     public static final BooleanSetting EMOTES_PICKER =
-            new BooleanSetting("emotes_picker", true);
+            wrap(app.morphe.extension.settings.Settings.EMOTES_PICKER);
     public static final BooleanSetting EMOTES_AUTOCOMPLETE =
-            new BooleanSetting("emotes_autocomplete", true);
+            wrap(app.morphe.extension.settings.Settings.EMOTES_AUTOCOMPLETE);
     public static final BooleanSetting EMOTES_TAP_PREVIEW =
-            new BooleanSetting("emotes_tap_preview", true);
+            wrap(app.morphe.extension.settings.Settings.EMOTES_TAP_PREVIEW);
     public static final BooleanSetting EMOTES_ZERO_WIDTH =
-            new BooleanSetting("emotes_zero_width", true);
+            wrap(app.morphe.extension.settings.Settings.EMOTES_ZERO_WIDTH);
 
     // Chat.
     public static final BooleanSetting CHAT_DELETED_MESSAGES =
-            new BooleanSetting("chat_deleted_messages", true);
+            wrap(app.morphe.extension.settings.Settings.CHAT_DELETED_MESSAGES);
     public static final StringSetting CHAT_DELETED_MESSAGES_STYLE =
-            new StringSetting("chat_deleted_messages_style", "mod");
+            wrap(app.morphe.extension.settings.Settings.CHAT_DELETED_MESSAGES_STYLE);
     public static final BooleanSetting CHAT_TIMESTAMPS =
-            new BooleanSetting("chat_timestamps", true);
+            wrap(app.morphe.extension.settings.Settings.CHAT_TIMESTAMPS);
     public static final BooleanSetting CHAT_MENTION_HIGHLIGHT =
-            new BooleanSetting("chat_mention_highlight", true);
+            wrap(app.morphe.extension.settings.Settings.CHAT_MENTION_HIGHLIGHT);
     public static final IntSetting CHAT_MENTION_HIGHLIGHT_COLOR =
-            new IntSetting("chat_mention_highlight_color", 0x4D9146FF);
+            wrap(app.morphe.extension.settings.Settings.CHAT_MENTION_HIGHLIGHT_COLOR);
     public static final BooleanSetting CHAT_MENTION_SOUND =
-            new BooleanSetting("chat_mention_sound", true);
+            wrap(app.morphe.extension.settings.Settings.CHAT_MENTION_SOUND);
     public static final IntSetting CHAT_MENTION_SOUND_COOLDOWN_MS =
-            new IntSetting("chat_mention_sound_cooldown_ms", 5000, 0, 60000);
+            wrap(app.morphe.extension.settings.Settings.CHAT_MENTION_SOUND_COOLDOWN_MS);
     public static final StringSetting CHAT_TIMESTAMP_FORMAT =
-            new StringSetting("chat_timestamp_format", "h24");
+            wrap(app.morphe.extension.settings.Settings.CHAT_TIMESTAMP_FORMAT);
     public static final BooleanSetting LANDSCAPE_CHAT_SIZE_ENABLED =
-            new BooleanSetting("landscape_chat_size_enabled", true);
+            wrap(app.morphe.extension.settings.Settings.LANDSCAPE_CHAT_SIZE_ENABLED);
     public static final IntSetting LANDSCAPE_CHAT_SIZE =
-            new IntSetting("landscape_chat_size", 30, 10, 70);
+            wrap(app.morphe.extension.settings.Settings.LANDSCAPE_CHAT_SIZE);
     public static final BooleanSetting LANDSCAPE_CHAT_OPACITY_ENABLED =
-            new BooleanSetting("landscape_chat_opacity_enabled", true);
+            wrap(app.morphe.extension.settings.Settings.LANDSCAPE_CHAT_OPACITY_ENABLED);
     public static final IntSetting LANDSCAPE_CHAT_OPACITY =
-            new IntSetting("landscape_chat_opacity", 30, 0, 100);
+            wrap(app.morphe.extension.settings.Settings.LANDSCAPE_CHAT_OPACITY);
     public static final BooleanSetting HIDE_LANDSCAPE_CHAT_INPUT =
-            new BooleanSetting("hide_landscape_chat_input", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_LANDSCAPE_CHAT_INPUT);
 
     // Player.
     public static final BooleanSetting SHOW_REFRESH_BUTTON =
-            new BooleanSetting("show_refresh_button", true);
+            wrap(app.morphe.extension.settings.Settings.SHOW_REFRESH_BUTTON);
     /** Controls the custom live Video Stats button beside Reload Stream. */
     public static final BooleanSetting SHOW_VIDEO_STATS_BUTTON =
-            new BooleanSetting("show_video_stats_button", true);
+            wrap(app.morphe.extension.settings.Settings.SHOW_VIDEO_STATS_BUTTON);
     public static final BooleanSetting VOLUME_GESTURE =
-            new BooleanSetting("volume_gesture", true);
+            wrap(app.morphe.extension.settings.Settings.VOLUME_GESTURE);
     public static final BooleanSetting BRIGHTNESS_GESTURE =
-            new BooleanSetting("brightness_gesture", true);
+            wrap(app.morphe.extension.settings.Settings.BRIGHTNESS_GESTURE);
     public static final BooleanSetting GESTURE_OSD =
-            new BooleanSetting("gesture_osd", true);
+            wrap(app.morphe.extension.settings.Settings.GESTURE_OSD);
     public static final BooleanSetting CUSTOM_FORWARD_SEEK =
-            new BooleanSetting("custom_forward_seek", true);
+            wrap(app.morphe.extension.settings.Settings.CUSTOM_FORWARD_SEEK);
     public static final IntSetting FORWARD_SEEK_SECONDS =
-            new IntSetting("forward_seek_seconds", 30, 5, 120);
+            wrap(app.morphe.extension.settings.Settings.FORWARD_SEEK_SECONDS);
     public static final BooleanSetting CUSTOM_REWIND_SEEK =
-            new BooleanSetting("custom_rewind_seek", true);
+            wrap(app.morphe.extension.settings.Settings.CUSTOM_REWIND_SEEK);
     public static final IntSetting REWIND_SEEK_SECONDS =
-            new IntSetting("rewind_seek_seconds", 10, 5, 120);
+            wrap(app.morphe.extension.settings.Settings.REWIND_SEEK_SECONDS);
     /** Controls whether the sleep-timer entry/button is exposed. */
     public static final BooleanSetting SHOW_SLEEP_TIMER =
-            new BooleanSetting("show_sleep_timer", true);
+            wrap(app.morphe.extension.settings.Settings.SHOW_SLEEP_TIMER);
 
     // Interface / Feed.
     public static final BooleanSetting HIDE_STORIES =
-            new BooleanSetting("hide_stories", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_STORIES);
     public static final BooleanSetting HIDE_RECOMMENDATIONS =
-            new BooleanSetting("hide_recommendations", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_RECOMMENDATIONS);
     public static final BooleanSetting HIDE_FEATURED_CLIPS =
-            new BooleanSetting("hide_featured_clips", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_FEATURED_CLIPS);
     public static final BooleanSetting FORCE_SEARCH_BUTTON =
-            new BooleanSetting("force_search_button", true);
+            wrap(app.morphe.extension.settings.Settings.FORCE_SEARCH_BUTTON);
     public static final BooleanSetting HIDE_RESUME_WATCHING =
-            new BooleanSetting("hide_resume_watching", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_RESUME_WATCHING);
     public static final BooleanSetting HIDE_OFFLINE_CHANNELS =
-            new BooleanSetting("hide_offline_channels", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_OFFLINE_CHANNELS);
     public static final BooleanSetting HIDE_UPCOMING_STREAMS =
-            new BooleanSetting("hide_upcoming_streams", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_UPCOMING_STREAMS);
     public static final BooleanSetting HIDE_GAME_SECTION =
-            new BooleanSetting("hide_game_section", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_GAME_SECTION);
     public static final BooleanSetting HIDE_HOME_LEADERBOARDS =
-            new BooleanSetting("hide_home_leaderboards", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_HOME_LEADERBOARDS);
     public static final BooleanSetting FULL_FOLLOWED_CARDS =
-            new BooleanSetting("full_followed_cards", true);
+            wrap(app.morphe.extension.settings.Settings.FULL_FOLLOWED_CARDS);
     public static final BooleanSetting HIDE_CREATE_BUTTON =
-            new BooleanSetting("hide_create_button", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_CREATE_BUTTON);
     public static final BooleanSetting HIDE_PLAYER_CREATE_CLIP_BUTTON =
-            new BooleanSetting("hide_player_create_clip_button", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_PLAYER_CREATE_CLIP_BUTTON);
     public static final BooleanSetting HIDE_PLAYER_LIVE_SHARE_BUTTON =
-            new BooleanSetting("hide_player_live_share_button", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_PLAYER_LIVE_SHARE_BUTTON);
     public static final BooleanSetting HIDE_CAST_BUTTON =
-            new BooleanSetting("hide_cast_button", true);
+            wrap(app.morphe.extension.settings.Settings.HIDE_CAST_BUTTON);
     public static final BooleanSetting DISABLE_LINK_DISCLAIMER =
-            new BooleanSetting("disable_link_disclaimer", true);
+            wrap(app.morphe.extension.settings.Settings.DISABLE_LINK_DISCLAIMER);
 
     // Privacy.
     public static final BooleanSetting DISABLE_COMSCORE =
-            new BooleanSetting("disable_comscore", true);
+            wrap(app.morphe.extension.settings.Settings.DISABLE_COMSCORE);
     public static final BooleanSetting DISABLE_BUGSNAG =
-            new BooleanSetting("disable_bugsnag", true);
+            wrap(app.morphe.extension.settings.Settings.DISABLE_BUGSNAG);
 
     private Settings() {
     }
 }
-

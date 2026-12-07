@@ -2,7 +2,7 @@ package app.morphe.extension.settings;
 
 import android.content.SharedPreferences;
 
-public final class IntSetting extends Setting<Integer> {
+public class IntSetting extends Setting<Integer> {
     public final int min;
     public final int max;
 
@@ -14,7 +14,11 @@ public final class IntSetting extends Setting<Integer> {
      * @param max Largest valid value.
      */
     public IntSetting(String key, int defaultValue, int min, int max) {
-        super(key, defaultValue);
+        this(key, defaultValue, min, max, true);
+    }
+
+    protected IntSetting(String key, int defaultValue, int min, int max, boolean register) {
+        super(key, defaultValue, register);
         this.min = min;
         this.max = max;
         this.cached = defaultValue;
@@ -48,11 +52,12 @@ public final class IntSetting extends Setting<Integer> {
     public void save(Integer value) {
         if (value == null) return;
         int raw = value;
-        cached = raw < min || raw > max ? defaultValue : raw;
+        int resolved = raw < min || raw > max ? defaultValue : raw;
+        cached = resolved;
         SharedPreferences preferences = preferences();
         if (preferences == null) return;
         loaded = true;
-        preferences.edit().putInt(key, raw).apply();
+        preferences.edit().putInt(key, resolved).apply();
     }
 
     @Override

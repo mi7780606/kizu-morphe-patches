@@ -40,9 +40,15 @@ public abstract class Setting<T> {
     public final T defaultValue;
 
     protected Setting(String key, T defaultValue) {
+        this(key, defaultValue, true);
+    }
+
+    protected Setting(String key, T defaultValue, boolean register) {
         this.key = key;
         this.defaultValue = defaultValue;
-        INSTANCES.computeIfAbsent(key, ignored -> new CopyOnWriteArrayList<>()).add(this);
+        if (register) {
+            INSTANCES.computeIfAbsent(key, ignored -> new CopyOnWriteArrayList<>()).add(this);
+        }
     }
 
     public abstract T get();
@@ -68,10 +74,11 @@ public abstract class Setting<T> {
     /**
      * @return The preferences, or null if called before the app context is known.
      */
-    protected static SharedPreferences preferences() {
+    public static SharedPreferences preferences() {
         SharedPreferences existing = cachedPreferences;
         if (existing != null) return existing;
-        Context context = Utils.getContext();
+        Context context = app.morphe.extension.Utils.getContext();
+        if (context == null) context = Utils.getContext();
         if (context == null) return null;
         Context appContext = context.getApplicationContext();
         if (appContext != null) context = appContext;

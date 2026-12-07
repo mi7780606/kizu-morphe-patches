@@ -2,7 +2,7 @@ package app.morphe.extension.settings;
 
 import android.content.SharedPreferences;
 
-public final class BooleanSetting extends Setting<Boolean> {
+public class BooleanSetting extends Setting<Boolean> {
     private volatile boolean loaded;
     private volatile boolean cached;
 
@@ -11,9 +11,13 @@ public final class BooleanSetting extends Setting<Boolean> {
         this.cached = defaultValue;
     }
 
+    protected BooleanSetting(String key, boolean defaultValue, boolean register) {
+        super(key, defaultValue, register);
+        this.cached = defaultValue;
+    }
+
     @Override
     public Boolean get() {
-        if ("emotes_animated".equals(key)) return true;
         if (loaded) return cached;
         SharedPreferences preferences = preferences();
         if (preferences == null) return defaultValue;
@@ -30,7 +34,7 @@ public final class BooleanSetting extends Setting<Boolean> {
 
     @Override
     public void save(Boolean value) {
-        boolean effective = "emotes_animated".equals(key) || Boolean.TRUE.equals(value);
+        boolean effective = Boolean.TRUE.equals(value);
         cached = effective;
         SharedPreferences preferences = preferences();
         if (preferences == null) return;

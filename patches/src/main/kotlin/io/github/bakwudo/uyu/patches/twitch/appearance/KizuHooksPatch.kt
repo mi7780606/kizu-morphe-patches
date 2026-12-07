@@ -1,7 +1,6 @@
 package io.github.bakwudo.uyu.patches.twitch.appearance
 
 import app.morphe.patcher.Fingerprint
-import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructionsWithLabels
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.patch.PatchException
@@ -10,6 +9,7 @@ import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import io.github.bakwudo.uyu.patches.util.addInstructionsAtControlFlowLabel
 import io.github.bakwudo.uyu.patches.util.thisRegister
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
 import io.github.bakwudo.uyu.patches.twitch.shared.sharedExtensionPatch
@@ -53,7 +53,10 @@ val kizuHooksPatch = bytecodePatch(
                 .sortedDescending()
             if (returns.isEmpty()) throw PatchException("Kizu hooks: no return in $type.")
             for (i in returns) {
-                ctor.addInstruction(i, "invoke-static {p0}, $HOOKS->$callback(Ljava/lang/Object;)V")
+                ctor.addInstructionsAtControlFlowLabel(
+                    i,
+                    "invoke-static/range {p0 .. p0}, $HOOKS->$callback(Ljava/lang/Object;)V",
+                )
             }
         }
         hookConstructor(CHAT_INPUT, "onChatInputCreated")
@@ -78,19 +81,30 @@ val kizuHooksPatch = bytecodePatch(
                         ((it as ReferenceInstruction).reference as FieldReference).let { f -> f.type == f.definingClass }
                 }?.let { (it as ReferenceInstruction).reference as FieldReference }
                     ?: throw PatchException("hype train: remove event singleton not found.")
-                if (thisRegister == 0) throw PatchException("hype train: no free register.")
-                addInstructionsWithLabels(
-                    0,
+                if (thisRegister < 1) throw PatchException("hype train: no free register.")
+                val compareSetup = if (thisRegister >= 2) {
+                    """
+                        move-object/from16 v1, p1
+                        sget-object v0, ${removeField.definingClass}->${removeField.name}:${removeField.type}
+                        if-eq v1, v0, :keep
+                    """.trimIndent()
+                } else {
                     """
                         sget-object v0, ${removeField.definingClass}->${removeField.name}:${removeField.type}
                         if-eq p1, v0, :keep
+                    """.trimIndent()
+                }
+                addInstructionsWithLabels(
+                    0,
+                    """
+                        $compareSetup
                         invoke-static {}, $HYPE_TRAIN->hideHypeTrain()Z
                         move-result v0
                         if-eqz v0, :keep
                         return-void
                         :keep
                         nop
-                    """,
+                    """.trimIndent(),
                 )
             }
         } catch (e: Exception) {

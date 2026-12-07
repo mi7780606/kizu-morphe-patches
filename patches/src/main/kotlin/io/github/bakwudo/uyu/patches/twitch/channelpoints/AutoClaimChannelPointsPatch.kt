@@ -1,15 +1,14 @@
 package io.github.bakwudo.uyu.patches.twitch.channelpoints
 
-import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
+import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.bytecodePatch
 import com.android.tools.smali.dexlib2.Opcode
-import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c
-import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import io.github.bakwudo.uyu.patches.twitch.settings.setPatchIncluded
 import io.github.bakwudo.uyu.patches.twitch.settings.settingsPatch
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
 import io.github.bakwudo.uyu.patches.twitch.shared.sharedExtensionPatch
+import io.github.bakwudo.uyu.patches.util.addInstructionsAtControlFlowLabel
 
 private const val CHANNEL_CLASS =
     "Ltv/twitch/android/shared/chat/pub/messages/data/ChannelChatConnectionKey;"
@@ -34,27 +33,20 @@ internal val autoClaimChannelPointsPatch = bytecodePatch {
             "Kizu Channel Points: expected one ChannelChatConnectionKey(String,String) constructor.",
         )
 
-        val returnIndex = constructor.implementation?.instructions?.indexOfLast {
-            it.opcode == Opcode.RETURN_VOID
-        } ?: -1
-        if (returnIndex < 0) {
+        val returnIndices = constructor.instructions.indices.filter {
+            constructor.instructions[it].opcode == Opcode.RETURN_VOID
+        }
+        if (returnIndices.isEmpty()) {
             throw PatchException("Kizu Channel Points: channel constructor has no return-void.")
         }
 
         // This hook is owned by the Channel Points patch so auto-claim remains functional even
         // if the third-party-emotes patch changes independently.
-        constructor.addInstruction(
-            returnIndex,
-            BuilderInstruction35c(
-                Opcode.INVOKE_STATIC,
-                2, 1, 2, 0, 0, 0,
-                ImmutableMethodReference(
-                    CHANNEL_POINTS,
-                    "onChannelChanged",
-                    listOf("Ljava/lang/String;", "Ljava/lang/String;"),
-                    "V",
-                ),
-            ),
-        )
+        returnIndices.asReversed().forEach { returnIndex ->
+            constructor.addInstructionsAtControlFlowLabel(
+                returnIndex,
+                "invoke-static/range { p1 .. p2 }, $CHANNEL_POINTS->onChannelChanged(Ljava/lang/String;Ljava/lang/String;)V",
+            )
+        }
     }
 }

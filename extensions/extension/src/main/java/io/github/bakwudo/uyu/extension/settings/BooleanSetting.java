@@ -1,45 +1,32 @@
 package io.github.bakwudo.uyu.extension.settings;
 
-import android.content.SharedPreferences;
-
-public final class BooleanSetting extends Setting<Boolean> {
-    private volatile boolean loaded;
-    private volatile boolean cached;
+/**
+ * Compatibility wrapper sharing canonical state and cache with {@link app.morphe.extension.settings.BooleanSetting}.
+ */
+public final class BooleanSetting extends app.morphe.extension.settings.BooleanSetting {
+    private final app.morphe.extension.settings.BooleanSetting delegate;
 
     public BooleanSetting(String key, boolean defaultValue) {
         super(key, defaultValue);
-        this.cached = defaultValue;
+        this.delegate = null;
+    }
+
+    BooleanSetting(app.morphe.extension.settings.BooleanSetting delegate) {
+        super(delegate.key, delegate.defaultValue, false);
+        this.delegate = delegate;
     }
 
     @Override
     public Boolean get() {
-        if ("emotes_animated".equals(key)) return true;
-        if (loaded) return cached;
-        SharedPreferences preferences = preferences();
-        if (preferences == null) return defaultValue;
-        boolean value;
-        try {
-            value = preferences.getBoolean(key, defaultValue);
-        } catch (ClassCastException ex) {
-            value = defaultValue;
-        }
-        cached = value;
-        loaded = true;
-        return value;
+        return delegate != null ? delegate.get() : super.get();
     }
 
     @Override
     public void save(Boolean value) {
-        boolean effective = "emotes_animated".equals(key) || Boolean.TRUE.equals(value);
-        cached = effective;
-        SharedPreferences preferences = preferences();
-        if (preferences == null) return;
-        loaded = true;
-        preferences.edit().putBoolean(key, effective).apply();
-    }
-
-    @Override
-    protected void invalidate() {
-        loaded = false;
+        if (delegate != null) {
+            delegate.save(value);
+        } else {
+            super.save(value);
+        }
     }
 }

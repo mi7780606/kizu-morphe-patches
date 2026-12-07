@@ -2,12 +2,17 @@ package app.morphe.extension.settings;
 
 import android.content.SharedPreferences;
 
-public final class StringSetting extends Setting<String> {
+public class StringSetting extends Setting<String> {
     private volatile boolean loaded;
     private volatile String cached;
 
     public StringSetting(String key, String defaultValue) {
         super(key, defaultValue);
+        this.cached = defaultValue;
+    }
+
+    protected StringSetting(String key, String defaultValue, boolean register) {
+        super(key, defaultValue, register);
         this.cached = defaultValue;
     }
 

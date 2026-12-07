@@ -1,23 +1,20 @@
 package io.github.bakwudo.uyu.extension.settings;
 
+/**
+ * Compatibility facade delegating to {@link app.morphe.extension.settings.PrivacySupport}.
+ */
 public final class PrivacySupport {
     private PrivacySupport() {}
 
     public static boolean shouldDisableComscore() {
-        return Settings.DISABLE_COMSCORE.get();
+        return app.morphe.extension.settings.PrivacySupport.shouldDisableComscore();
     }
 
     public static void beforeCrashReport() {
-        if (!Settings.DISABLE_BUGSNAG.get()) return;
-        try {
-            Class<?> clazz = Class.forName("com.google.firebase.crashlytics.FirebaseCrashlytics");
-            Object instance = clazz.getMethod("getInstance").invoke(null);
-            clazz.getMethod("setCrashlyticsCollectionEnabled", boolean.class)
-                    .invoke(instance, false);
-        } catch (Throwable ignored) {}
+        app.morphe.extension.settings.PrivacySupport.beforeCrashReport();
     }
 
     public static boolean shouldDisableCrashReporting() {
-        return Settings.DISABLE_BUGSNAG.get();
+        return app.morphe.extension.settings.PrivacySupport.shouldDisableCrashReporting();
     }
 }

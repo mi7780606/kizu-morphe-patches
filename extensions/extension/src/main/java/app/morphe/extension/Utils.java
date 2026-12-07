@@ -115,6 +115,7 @@ public final class Utils {
     public static void setContext(Context appContext) {
         context = appContext;
         io.github.bakwudo.uyu.extension.Utils.setContext(appContext);
+        try { app.morphe.extension.settings.PrivacySupport.beforeCrashReport(); } catch (Throwable ignored) {}
         EmoteSupport.init(appContext);
         ChannelPoints.start(appContext);
         try { PredictionBetter.start(appContext); } catch (Throwable ignored) {}

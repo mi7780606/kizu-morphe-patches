@@ -15,6 +15,7 @@ import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.OffsetInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
@@ -133,11 +134,19 @@ private fun BytecodePatchContext.hookPlayerEvents() {
 
     hookPlayerMute()
 
-    // The event dispatch of each player: an instance method that takes only a player event.
+    // The event dispatch of each player: a concrete instance method that takes only a player event.
+    val excludedFlags = AccessFlags.STATIC.value or
+        AccessFlags.ABSTRACT.value or
+        AccessFlags.NATIVE.value or
+        AccessFlags.SYNTHETIC.value or
+        AccessFlags.BRIDGE.value
     val dispatchers = mutableListOf<Pair<String, String>>()
     classDefForEach { classDef ->
         classDef.methods.forEach { method ->
-            if (!AccessFlags.STATIC.isSet(method.accessFlags) && method.returnType == "V" &&
+            if ((method.accessFlags and excludedFlags) == 0 &&
+                method.name != "<init>" &&
+                method.implementation != null &&
+                method.returnType == "V" &&
                 method.parameterTypes.map { it.toString() } == listOf(eventBase)
             ) {
                 dispatchers += classDef.type to method.name
@@ -146,7 +155,7 @@ private fun BytecodePatchContext.hookPlayerEvents() {
     }
     if (dispatchers.isEmpty()) throw PatchException("No player sends $eventBase events.")
 
-    dispatchers.forEach { (playerType, methodName) -> hookPlayerEventDispatch(playerType, methodName, eventBase) }
+    dispatchers.distinct().forEach { (playerType, methodName) -> hookPlayerEventDispatch(playerType, methodName, eventBase) }
 }
 
 private fun BytecodePatchContext.hookPlayerEventDispatch(playerType: String, methodName: String, eventBase: String) {
@@ -165,39 +174,44 @@ private fun BytecodePatchContext.hookPlayerEventDispatch(playerType: String, met
         true
     } ?: throw PatchException("Render view field not found in the player $playerType.")
 
-    player.methods.add(
-        ImmutableMethod(
-            player.type,
-            PLAYER_EVENT_HELPER,
-            listOf(
-                ImmutableMethodParameter(player.type, null, null),
-                ImmutableMethodParameter(eventBase, null, null),
-            ),
-            "Z",
-            AccessFlags.PUBLIC.value or AccessFlags.STATIC.value,
-            null,
-            null,
-            MutableMethodImplementation(4),
-        ).toMutable().apply {
-            addInstructionsWithLabels(
-                0,
-                """
-                    iget-object v0, p0, $playerType->${renderViewField.name}:${renderViewField.type}
-                    const/4 v1, 0x0
-                    if-eqz v0, :report
-                    invoke-interface { v0 }, $getView
-                    move-result-object v1
-                    :report
-                    invoke-static { p0, v1, p1 }, $EXTENSION_CLASS->onPlayerEvent(Ljava/lang/Object;Landroid/view/View;Ljava/lang/Object;)Z
-                    move-result v0
-                    return v0
-                """,
-            )
-        },
-    )
+    if (player.methods.none { it.name == PLAYER_EVENT_HELPER }) {
+        player.methods.add(
+            ImmutableMethod(
+                player.type,
+                PLAYER_EVENT_HELPER,
+                listOf(
+                    ImmutableMethodParameter(player.type, null, null),
+                    ImmutableMethodParameter(eventBase, null, null),
+                ),
+                "Z",
+                AccessFlags.PUBLIC.value or AccessFlags.STATIC.value,
+                null,
+                null,
+                MutableMethodImplementation(4),
+            ).toMutable().apply {
+                addInstructionsWithLabels(
+                    0,
+                    """
+                        iget-object v0, p0, $playerType->${renderViewField.name}:${renderViewField.type}
+                        const/4 v1, 0x0
+                        if-eqz v0, :report
+                        invoke-interface { v0 }, $getView
+                        move-result-object v1
+                        :report
+                        invoke-static { p0, v1, p1 }, $EXTENSION_CLASS->onPlayerEvent(Ljava/lang/Object;Landroid/view/View;Ljava/lang/Object;)Z
+                        move-result v0
+                        return v0
+                    """,
+                )
+            },
+        )
+    }
 
     val dispatch = player.methods.single {
-        it.name == methodName && it.parameterTypes.map { type -> type.toString() } == listOf(eventBase)
+        !AccessFlags.STATIC.isSet(it.accessFlags) &&
+            it.name == methodName &&
+            it.returnType == "V" &&
+            it.parameterTypes.map { type -> type.toString() } == listOf(eventBase)
     }
     dispatch.apply {
         // v0 is used before the method's own code runs, so it must not be a parameter.
@@ -221,13 +235,51 @@ private fun BytecodePatchContext.hookPlayerEventDispatch(playerType: String, met
  * does: it calls the player's mute method, or its unmute method.
  */
 private fun BytecodePatchContext.hookPlayerMute() {
-    val calls = PlayerPresenterSetMutedFingerprint.method.instructions
-        .filter { it.opcode == Opcode.INVOKE_INTERFACE }
-        .map { (it as ReferenceInstruction).reference as MethodReference }
-        .filter { it.returnType == "V" && it.parameterTypes.map { type -> type.toString() } == listOf("Z") }
-    val mute = calls.firstOrNull()
-    val unmute = calls.lastOrNull()
-    if (mute == null || unmute == null || mute.name == unmute.name || mute.definingClass != unmute.definingClass) {
+    val method = PlayerPresenterSetMutedFingerprint.method
+    val insns = method.instructions.toList()
+    val offsets = IntArray(insns.size)
+    var cursor = 0
+    for (i in insns.indices) {
+        offsets[i] = cursor
+        cursor += insns[i].codeUnits
+    }
+    val callSites = insns.indices.mapNotNull { idx ->
+        val insn = insns[idx]
+        if (insn.opcode != Opcode.INVOKE_INTERFACE && insn.opcode != Opcode.INVOKE_INTERFACE_RANGE) {
+            return@mapNotNull null
+        }
+        val ref = (insn as ReferenceInstruction).reference as MethodReference
+        if (ref.returnType == "V" && ref.parameterTypes.map { type -> type.toString() } == listOf("Z")) {
+            idx to ref
+        } else {
+            null
+        }
+    }
+    if (callSites.size < 2) {
+        throw PatchException("Player mute and unmute calls not found in setMuted.")
+    }
+    val firstSite = callSites.first()
+    val secondSite = callSites.last()
+    val paramReg = if (AccessFlags.STATIC.isSet(method.accessFlags)) 0 else method.thisRegister + 1
+    val branchIdx = insns.indices.lastOrNull { idx ->
+        if (idx >= firstSite.first) return@lastOrNull false
+        val insn = insns[idx]
+        if (insn.opcode != Opcode.IF_EQZ && insn.opcode != Opcode.IF_NEZ) return@lastOrNull false
+        if ((insn as OneRegisterInstruction).registerA != paramReg) return@lastOrNull false
+        val targetOffset = offsets[idx] + (insn as OffsetInstruction).codeOffset
+        val targetIdx = offsets.indexOfFirst { it == targetOffset }
+        targetIdx in (firstSite.first + 1)..secondSite.first
+    }
+    val (mute, unmute) = if (branchIdx != null) {
+        if (insns[branchIdx].opcode == Opcode.IF_EQZ) {
+            firstSite.second to secondSite.second
+        } else {
+            secondSite.second to firstSite.second
+        }
+    } else {
+        firstSite.second to secondSite.second
+    }
+    if (mute.name == unmute.name || mute.definingClass != unmute.definingClass) {
         throw PatchException("Player mute and unmute calls not found in setMuted.")
     }
     val player = mute.definingClass
@@ -350,26 +402,33 @@ private fun BytecodePatchContext.hookProxy() {
     // is wrapped so a failed proxy falls back to Twitch.
     val preloadCalls = mutableListOf<Pair<String, Method>>()
     var preload: MethodReference? = null
-    var preloadOpcode: Opcode? = null
+    var preloadIsInterface: Boolean? = null
     classDefForEach { classDef ->
         classDef.methods.forEach { method ->
             method.implementation?.instructions?.forEach { instruction ->
                 val reference = (instruction as? ReferenceInstruction)?.reference as? MethodReference
                 if (reference != null && isIvsPreload(reference)) {
                     preloadCalls += classDef.type to method
+                    val isInterface = instruction.opcode == Opcode.INVOKE_INTERFACE ||
+                        instruction.opcode == Opcode.INVOKE_INTERFACE_RANGE
                     if (preload == null) {
                         preload = reference
-                        preloadOpcode = instruction.opcode
+                        preloadIsInterface = isInterface
+                    } else if (
+                        preload!!.definingClass != reference.definingClass ||
+                        preload!!.parameterTypes.map { it.toString() } != reference.parameterTypes.map { it.toString() } ||
+                        preloadIsInterface != isInterface
+                    ) {
+                        throw PatchException(
+                            "Ambiguous MediaPlayer.preload signature: ${preload!!.definingClass}(${preload!!.parameterTypes}) vs ${reference.definingClass}(${reference.parameterTypes}).",
+                        )
                     }
                 }
             }
         }
     }
     val preloadReference = preload ?: throw PatchException("MediaPlayer.preload call not found.")
-    val invoke = when (preloadOpcode) {
-        Opcode.INVOKE_INTERFACE, Opcode.INVOKE_INTERFACE_RANGE -> "invoke-interface"
-        else -> "invoke-virtual"
-    }
+    val invoke = if (preloadIsInterface == true) "invoke-interface" else "invoke-virtual"
     val listenerType = preloadReference.parameterTypes[1].toString()
     replaceMethodBody(
         PLAYER_EVENTS_CLASS,
@@ -467,6 +526,7 @@ private fun metadataFloatGetter(eventType: String, metadataField: FieldReference
     if-eqz v0, :none
     check-cast p0, $eventType
     iget-object v0, p0, $eventType->${metadataField.name}:${metadataField.type}
+    if-eqz v0, :none
     iget v0, v0, ${field.definingClass}->${field.name}:F
     return v0
     :none

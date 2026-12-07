@@ -1,18 +1,18 @@
 package io.github.bakwudo.uyu.patches.twitch.emotes
 
+import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
-import app.morphe.patcher.extensions.InstructionExtensions.addInstruction
 import app.morphe.patcher.patch.PatchException
 import app.morphe.patcher.patch.bytecodePatch
 import com.android.tools.smali.dexlib2.Opcode
-import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c
-import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
 import io.github.bakwudo.uyu.patches.twitch.shared.sharedExtensionPatch
+import io.github.bakwudo.uyu.patches.util.addInstructionsAtControlFlowLabel
+import io.github.bakwudo.uyu.patches.util.thisRegister
 
 private const val EXTENSION = "Lapp/morphe/extension/twitch/emotes/EmoteSupport;"
 private const val PICKER_BRIDGE = "Lapp/morphe/extension/twitch/emotes/EmotePickerBridge;"
@@ -39,24 +39,19 @@ internal val thirdPartyEmotesPatch = bytecodePatch {
             "Kizu emotes: expected one ChannelChatConnectionKey(String,String) constructor.",
         )
 
-        val returnIndex = channelConstructor.instructions.indexOfLast { it.opcode.name == "return-void" }
-        if (returnIndex < 0) {
+        val returnIndices = channelConstructor.instructions.indices.filter {
+            channelConstructor.instructions[it].opcode == Opcode.RETURN_VOID
+        }
+        if (returnIndices.isEmpty()) {
             throw PatchException("Kizu emotes: channel connection constructor has no return-void.")
         }
 
-        channelConstructor.addInstruction(
-            returnIndex,
-            BuilderInstruction35c(
-                Opcode.INVOKE_STATIC,
-                2, 1, 2, 0, 0, 0,
-                ImmutableMethodReference(
-                    EXTENSION,
-                    "onChannelChanged",
-                    listOf("Ljava/lang/String;", "Ljava/lang/String;"),
-                    "V",
-                ),
-            ),
-        )
+        returnIndices.asReversed().forEach { returnIndex ->
+            channelConstructor.addInstructionsAtControlFlowLabel(
+                returnIndex,
+                "invoke-static/range { p1 .. p2 }, $EXTENSION->onChannelChanged(Ljava/lang/String;Ljava/lang/String;)V",
+            )
+        }
         // Locate Twitch's chat-row binder structurally. R8 class/method names are
         // not stable across Twitch releases, while the MessageRecyclerItem signature and
         // TextView.setText call provide a useful behavioral fingerprint.
@@ -119,18 +114,15 @@ internal val thirdPartyEmotesPatch = bytecodePatch {
         }
 
         val textViewRegister = registers.registerC
-        bindMethod.addInstruction(
+        val p1Register = bindMethod.thisRegister + 1
+        if (p1Register > 15 || textViewRegister > 15) {
+            throw PatchException(
+                "Kizu emotes: chat bind registers out of 4-bit range (p1=v$p1Register, tv=v$textViewRegister).",
+            )
+        }
+        bindMethod.addInstructions(
             textCall.index + 1,
-            BuilderInstruction35c(
-                Opcode.INVOKE_STATIC,
-                2, 1, textViewRegister, 0, 0, 0,
-                ImmutableMethodReference(
-                    EXTENSION,
-                    "bind",
-                    listOf("Ljava/lang/Object;", TEXT_VIEW),
-                    "V",
-                ),
-            ),
+            "invoke-static { p1, v$textViewRegister }, $EXTENSION->bind(Ljava/lang/Object;$TEXT_VIEW)V",
         )
     }
 }
