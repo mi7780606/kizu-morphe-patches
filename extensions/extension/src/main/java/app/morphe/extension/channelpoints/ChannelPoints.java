@@ -72,8 +72,17 @@ public final class ChannelPoints {
 
     private static final Object STATE_LOCK = new Object();
 
-    private static volatile String channelId;
-    private static volatile String channelLogin;
+    private static final class ActiveChannel {
+        final String id;
+        final String login;
+
+        ActiveChannel(String id, String login) {
+            this.id = id;
+            this.login = login;
+        }
+    }
+
+    private static volatile ActiveChannel activeChannel;
     private static volatile String lastSuccessfulClaimKey;
     private static ScheduledFuture<?> pollFuture;
 
@@ -99,12 +108,20 @@ public final class ChannelPoints {
 
     /** Kizu: 視聴中チャンネルのID（予想の自動参加・手動賭けで使う） */
     public static String currentChannelId() {
-        return channelId;
+        ActiveChannel ch = activeChannel;
+        return ch == null ? null : ch.id;
     }
 
     /** Kizu: 視聴中チャンネルのログイン名（マルチ視聴で使う） */
     public static String currentChannelLogin() {
-        return channelLogin;
+        ActiveChannel ch = activeChannel;
+        return ch == null ? null : ch.login;
+    }
+
+    /** Clears the active channel when the player/stream closes. */
+    public static void clearActiveChannel() {
+        activeChannel = null;
+        lastSuccessfulClaimKey = null;
     }
 
     /** Called by the existing stable ChannelChatConnectionKey(String,String) hook. */
@@ -114,9 +131,11 @@ public final class ChannelPoints {
         String newLogin = normalize(login);
         if (newId == null && newLogin == null) return;
 
-        boolean changed = !same(newId, channelId) || !same(newLogin, channelLogin);
-        channelId = newId;
-        channelLogin = newLogin;
+        ActiveChannel prev = activeChannel;
+        String prevId = prev == null ? null : prev.id;
+        String prevLogin = prev == null ? null : prev.login;
+        boolean changed = !same(newId, prevId) || !same(newLogin, prevLogin);
+        activeChannel = new ActiveChannel(newId, newLogin);
 
         if (changed) {
             lastSuccessfulClaimKey = null;
@@ -132,8 +151,9 @@ public final class ChannelPoints {
     }
 
     private static void claimAvailable(Context context) {
-        String id = channelId;
-        String login = channelLogin;
+        ActiveChannel ch = activeChannel;
+        String id = ch == null ? null : ch.id;
+        String login = ch == null ? null : ch.login;
         if (id == null || id.isEmpty() || login == null || login.isEmpty()) return;
 
         String token = KizuRuntime.readAuthToken(context);

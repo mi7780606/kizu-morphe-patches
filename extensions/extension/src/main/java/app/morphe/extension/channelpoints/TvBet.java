@@ -47,8 +47,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import app.morphe.extension.KizuRuntime;
 import app.morphe.extension.settings.SettingsUi;
@@ -80,6 +83,7 @@ public final class TvBet {
     private static final int PINK = 0xFFF5009B;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final Object LOGIN_LOCK = new Object();
     private static volatile boolean loginRunning;
     private static volatile long loginSessionSeq;
 
@@ -137,32 +141,45 @@ public final class TvBet {
         openLp.topMargin = dp(d, 12);
         box.addView(openBtn, openLp);
 
-        final boolean[] closed = {false};
-        final ScheduledFuture<?>[] pollTask = {null};
-        final long session = ++loginSessionSeq;
+        final long session;
+        synchronized (LOGIN_LOCK) {
+            if (loginRunning) {
+                TwitchUi.showAlert(c, "Kizu用ログイン", "ログイン処理中です。少し待ってから開き直してください。");
+                return;
+            }
+            loginRunning = true;
+            session = ++loginSessionSeq;
+        }
 
-        Dialog dlg = TwitchUi.showThemedDialog(
-                c,
-                "Kizu用ログイン",
-                box,
-                null,
-                null,
-                null,
-                null,
-                "閉じる");
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        final AtomicReference<ScheduledFuture<?>> pollTask = new AtomicReference<>();
 
-        dlg.setOnDismissListener(x -> {
-            closed[0] = true;
-            ScheduledFuture<?> task = pollTask[0];
-            if (task != null) task.cancel(false);
-            if (loginSessionSeq == session) loginRunning = false;
-        });
-
-        if (loginRunning) {
-            msg.setText("ログイン処理中です。少し待ってから開き直してください。");
+        Dialog dlg;
+        try {
+            dlg = TwitchUi.showThemedDialog(
+                    c,
+                    "Kizu用ログイン",
+                    box,
+                    null,
+                    null,
+                    null,
+                    null,
+                    "閉じる");
+        } catch (Throwable t) {
+            synchronized (LOGIN_LOCK) {
+                if (loginSessionSeq == session) loginRunning = false;
+            }
             return;
         }
-        loginRunning = true;
+
+        dlg.setOnDismissListener(x -> {
+            closed.set(true);
+            ScheduledFuture<?> task = pollTask.getAndSet(null);
+            if (task != null) task.cancel(false);
+            synchronized (LOGIN_LOCK) {
+                if (loginSessionSeq == session) loginRunning = false;
+            }
+        });
 
         KizuRuntime.ioExecutor().execute(() -> {
             try {
@@ -176,7 +193,7 @@ public final class TvBet {
                 long until = System.currentTimeMillis() + j.optInt("expires_in", 1800) * 1000L;
 
                 MAIN.post(() -> {
-                    if (closed[0]) return;
+                    if (closed.get() || !isContextAlive(c)) return;
                     msg.setText("下のコードを twitch.tv/activate で入力して「許可」を押してください。許可すると自動で次へ進みます。");
                     codeView.setText(userCode);
                     codeCard.setVisibility(View.VISIBLE);
@@ -204,8 +221,10 @@ public final class TvBet {
                 scheduleLoginPoll(c, dlg, msg, closed, pollTask, session, deviceCode, interval, until);
             } catch (Throwable e) {
                 MAIN.post(() -> {
-                    if (!closed[0]) msg.setText("ログイン失敗: " + e);
-                    if (loginSessionSeq == session) loginRunning = false;
+                    if (!closed.get() && isContextAlive(c)) msg.setText("ログイン失敗: " + e);
+                    synchronized (LOGIN_LOCK) {
+                        if (loginSessionSeq == session) loginRunning = false;
+                    }
                 });
             }
         });
@@ -215,27 +234,35 @@ public final class TvBet {
             Context c,
             Dialog dlg,
             TextView msg,
-            boolean[] closed,
-            ScheduledFuture<?>[] pollTask,
+            AtomicBoolean closed,
+            AtomicReference<ScheduledFuture<?>> pollTask,
             long session,
             String deviceCode,
             int intervalSec,
             long untilMs
     ) {
-        if (closed[0] || loginSessionSeq != session) {
-            if (loginSessionSeq == session) loginRunning = false;
+        if (closed.get() || loginSessionSeq != session || !isContextAlive(c)) {
+            synchronized (LOGIN_LOCK) {
+                if (loginSessionSeq == session) loginRunning = false;
+            }
             return;
         }
         if (System.currentTimeMillis() >= untilMs) {
             MAIN.post(() -> {
-                if (!closed[0]) msg.setText("認証コードの有効期限が切れました。閉じてもう一度試してください。");
-                if (loginSessionSeq == session) loginRunning = false;
+                if (!closed.get() && isContextAlive(c)) {
+                    msg.setText("認証コードの有効期限が切れました。閉じてもう一度試してください。");
+                }
+                synchronized (LOGIN_LOCK) {
+                    if (loginSessionSeq == session) loginRunning = false;
+                }
             });
             return;
         }
-        pollTask[0] = KizuRuntime.scheduler().schedule(() -> KizuRuntime.ioExecutor().execute(() -> {
-            if (closed[0] || loginSessionSeq != session) {
-                if (loginSessionSeq == session) loginRunning = false;
+        ScheduledFuture<?> future = KizuRuntime.scheduler().schedule(() -> KizuRuntime.ioExecutor().execute(() -> {
+            if (closed.get() || loginSessionSeq != session || !isContextAlive(c)) {
+                synchronized (LOGIN_LOCK) {
+                    if (loginSessionSeq == session) loginRunning = false;
+                }
                 return;
             }
             try {
@@ -245,8 +272,11 @@ public final class TvBet {
                 JSONObject tj = parse(t[1]);
                 if (tj != null && tj.has("access_token")) {
                     KizuSettings.TV_TOKEN.save(tj.getString("access_token"));
-                    if (loginSessionSeq == session) loginRunning = false;
+                    synchronized (LOGIN_LOCK) {
+                        if (loginSessionSeq == session) loginRunning = false;
+                    }
                     MAIN.post(() -> {
+                        if (closed.get() || !isContextAlive(c)) return;
                         try { dlg.dismiss(); } catch (Throwable ignored) {}
                         load(c, null, null, null);
                     });
@@ -263,16 +293,34 @@ public final class TvBet {
                 }
                 if (!m.isEmpty()) {
                     final String fm = m;
-                    if (loginSessionSeq == session) loginRunning = false;
-                    MAIN.post(() -> { if (!closed[0]) msg.setText("ログイン失敗: " + fm); });
+                    synchronized (LOGIN_LOCK) {
+                        if (loginSessionSeq == session) loginRunning = false;
+                    }
+                    MAIN.post(() -> {
+                        if (!closed.get() && isContextAlive(c)) msg.setText("ログイン失敗: " + fm);
+                    });
                     return;
                 }
                 scheduleLoginPoll(c, dlg, msg, closed, pollTask, session, deviceCode, intervalSec, untilMs);
             } catch (Throwable e) {
-                if (loginSessionSeq == session) loginRunning = false;
-                MAIN.post(() -> { if (!closed[0]) msg.setText("ログイン失敗: " + e); });
+                synchronized (LOGIN_LOCK) {
+                    if (loginSessionSeq == session) loginRunning = false;
+                }
+                MAIN.post(() -> {
+                    if (!closed.get() && isContextAlive(c)) msg.setText("ログイン失敗: " + e);
+                });
             }
         }), intervalSec, TimeUnit.SECONDS);
+        pollTask.set(future);
+        if (closed.get() || loginSessionSeq != session) {
+            future.cancel(false);
+        }
+    }
+
+    private static boolean isContextAlive(Context c) {
+        if (c == null) return false;
+        Activity a = c instanceof Activity ? (Activity) c : Utils.findActivity(c);
+        return a == null || (!a.isFinishing() && !a.isDestroyed());
     }
 
     // ---------- 状態の取得 ----------
@@ -312,6 +360,7 @@ public final class TvBet {
             }
             if ("401".equals(r[0])) {
                 KizuSettings.TV_TOKEN.save("");
+                stopAllWatches();
                 st.error = "ログインの期限が切れました。もう一度開いてログインしてください。";
                 return st;
             }
@@ -815,7 +864,13 @@ public final class TvBet {
                 expect.setText("ポイントを入れてください");
                 return;
             }
-            if (st.balance >= 0 && p > st.balance) p = st.balance;
+            if (st.balance <= 0 || p > st.balance) {
+                expect.setTextColor(SettingsUi.dangerColor());
+                expect.setText(st.balance <= 0
+                        ? "所持ポイントがありません"
+                        : "所持ポイント（" + num(st.balance) + " pt）を超えています");
+                return;
+            }
             final int fp = p;
             final String outcomeId = outs.optJSONObject(s).optString("id");
             betBtn.setEnabled(false);
@@ -825,6 +880,13 @@ public final class TvBet {
                 MAIN.post(() -> {
                     if ("ok".equals(result[0])) {
                         watch(c.getApplicationContext(), st.channelId, eventId);
+                        Toast.makeText(c, result[1], Toast.LENGTH_SHORT).show();
+                        if (dlg.isShowing()) {
+                            load(c, dlg, root, null);
+                        } else {
+                            load(c, null, null, null);
+                        }
+                    } else if ("reload".equals(result[0])) {
                         Toast.makeText(c, result[1], Toast.LENGTH_SHORT).show();
                         if (dlg.isShowing()) {
                             load(c, dlg, root, null);
@@ -1039,57 +1101,109 @@ public final class TvBet {
 
     // ---------- 結果の見張り（賭けたときだけ、30秒ごと） ----------
 
-    private static final Set<String> WATCHING = Collections.synchronizedSet(new HashSet<>());
+    private static final int MAX_MISSING_WATCH_POLLS = 10;
+    private static final ConcurrentHashMap<String, AtomicReference<ScheduledFuture<?>>> WATCH_TASKS =
+            new ConcurrentHashMap<>();
 
-    private static void watch(Context app, String channelId, String eventId) {
-        if (eventId == null || !WATCHING.add(eventId)) return;
-        long until = System.currentTimeMillis() + 3L * 3600_000L;
-        scheduleWatchPoll(app, channelId, eventId, until);
+    private static void stopWatch(String eventId) {
+        if (eventId == null) return;
+        AtomicReference<ScheduledFuture<?>> ref = WATCH_TASKS.remove(eventId);
+        if (ref != null) {
+            ScheduledFuture<?> task = ref.getAndSet(null);
+            if (task != null) task.cancel(false);
+        }
     }
 
-    private static void scheduleWatchPoll(Context app, String channelId, String eventId, long until) {
-        if (System.currentTimeMillis() >= until) {
-            WATCHING.remove(eventId);
+    public static void stopAllWatches() {
+        for (String key : new ArrayList<>(WATCH_TASKS.keySet())) {
+            stopWatch(key);
+        }
+    }
+
+    private static void watch(Context appContext, String channelId, String eventId) {
+        if (eventId == null || appContext == null) return;
+        AtomicReference<ScheduledFuture<?>> ref = new AtomicReference<>();
+        if (WATCH_TASKS.putIfAbsent(eventId, ref) != null) return;
+        long until = System.currentTimeMillis() + 3L * 3600_000L;
+        scheduleWatchPoll(appContext, channelId, eventId, until, 0, ref);
+    }
+
+    private static void scheduleWatchPoll(
+            Context appContext,
+            String channelId,
+            String eventId,
+            long until,
+            int missingCount,
+            AtomicReference<ScheduledFuture<?>> ref
+    ) {
+        if (WATCH_TASKS.get(eventId) != ref
+                || System.currentTimeMillis() >= until
+                || KizuSettings.TV_TOKEN.get().trim().isEmpty()) {
+            stopWatch(eventId);
             return;
         }
-        KizuRuntime.scheduler().schedule(() -> KizuRuntime.ioExecutor().execute(() -> {
-            if (System.currentTimeMillis() >= until || KizuSettings.TV_TOKEN.get().trim().isEmpty()) {
-                WATCHING.remove(eventId);
+        ScheduledFuture<?> future = KizuRuntime.scheduler().schedule(() -> KizuRuntime.ioExecutor().execute(() -> {
+            if (WATCH_TASKS.get(eventId) != ref
+                    || System.currentTimeMillis() >= until
+                    || KizuSettings.TV_TOKEN.get().trim().isEmpty()
+                    || !app.morphe.extension.Utils.isAppInForeground()) {
+                stopWatch(eventId);
                 return;
             }
+            int nextMissing = missingCount;
             try {
                 JSONObject req = new JSONObject()
                         .put("operationName", "KizuRecentPredictions")
                         .put("variables", new JSONObject().put("id", channelId))
                         .put("query", "query KizuRecentPredictions($id: ID!) { user(id: $id) { channel { self {"
                                 + " recentPredictions { points pointsWon result event { id title } } } } } }");
-                JSONObject res = parse(gql(req.toString())[1]);
+                String[] r = gql(req.toString());
+                if ("401".equals(r[0])) {
+                    KizuSettings.TV_TOKEN.save("");
+                    stopAllWatches();
+                    return;
+                }
+                JSONObject res = parse(r[1]);
                 JSONObject self = res == null ? null : path(res, "data", "user", "channel", "self");
                 JSONArray rec = self == null ? null : self.optJSONArray("recentPredictions");
                 if (rec != null) {
+                    boolean found = false;
                     for (int i = 0; i < rec.length(); i++) {
                         JSONObject p = rec.optJSONObject(i);
                         JSONObject e = p == null ? null : p.optJSONObject("event");
                         if (e == null || !eventId.equals(e.optString("id"))) continue;
+                        found = true;
                         if (!resolved(p)) break;
                         if ("WIN".equalsIgnoreCase(p.optString("result"))) {
                             long plus = net(p);
                             String msg = "予想的中！ +" + num(plus) + " pt（" + e.optString("title") + "）";
-                            MAIN.post(() -> Toast.makeText(app, msg, Toast.LENGTH_LONG).show());
+                            MAIN.post(() -> Toast.makeText(appContext, msg, Toast.LENGTH_LONG).show());
                         }
-                        WATCHING.remove(eventId);
+                        stopWatch(eventId);
+                        return;
+                    }
+                    nextMissing = found ? 0 : (missingCount + 1);
+                    if (nextMissing >= MAX_MISSING_WATCH_POLLS) {
+                        stopWatch(eventId);
                         return;
                     }
                 }
             } catch (Throwable ignored) {
             }
-            scheduleWatchPoll(app, channelId, eventId, until);
+            scheduleWatchPoll(appContext, channelId, eventId, until, nextMissing, ref);
         }), 30L, TimeUnit.SECONDS);
+        ScheduledFuture<?> prev = ref.getAndSet(future);
+        if (prev != null && prev != future) {
+            prev.cancel(false);
+        }
+        if (WATCH_TASKS.get(eventId) != ref) {
+            future.cancel(false);
+        }
     }
 
     // ---------- 賭ける ----------
 
-    /** [ok|ng, メッセージ] */
+    /** [ok|reload|ng, メッセージ] */
     private static String[] bet(String eventId, String outcomeId, int points) {
         try {
             JSONObject vars = new JSONObject().put("input", new JSONObject()
@@ -1102,22 +1216,31 @@ public final class TvBet {
                     .put("variables", vars)
                     .put("query", BET_MUTATION);
             String[] r = gql(req.toString());
+            if ("401".equals(r[0])) {
+                KizuSettings.TV_TOKEN.save("");
+                stopAllWatches();
+                return new String[]{"ng", "ログインの期限が切れました。もう一度ログインしてください。"};
+            }
             JSONObject res = parse(r[1]);
             JSONObject mp = res == null ? null : path(res, "data", "makePrediction");
             if (mp == null) {
+                if ("0".equals(r[0]) || r[0].startsWith("5")) {
+                    return new String[]{"reload", "通信状態を確認するため最新状態を再取得します（HTTP " + r[0] + "）"};
+                }
                 JSONObject req2 = new JSONObject()
                         .put("operationName", "MakePrediction")
                         .put("variables", vars)
                         .put("extensions", new JSONObject().put("persistedQuery",
                                 new JSONObject().put("version", 1).put("sha256Hash", BET_HASH)));
                 String[] r2 = gql(req2.toString());
+                if ("401".equals(r2[0])) {
+                    KizuSettings.TV_TOKEN.save("");
+                    stopAllWatches();
+                    return new String[]{"ng", "ログインの期限が切れました。もう一度ログインしてください。"};
+                }
                 JSONObject res2 = parse(r2[1]);
                 mp = res2 == null ? null : path(res2, "data", "makePrediction");
                 if (mp == null) {
-                    if ("401".equals(r[0]) || "401".equals(r2[0])) {
-                        KizuSettings.TV_TOKEN.save("");
-                        return new String[]{"ng", "ログインの期限が切れました。もう一度ログインしてください。"};
-                    }
                     return new String[]{"ng", "失敗: HTTP " + r[0] + " / " + r2[0] + "\n" + shorten(r[1]) + "\n" + shorten(r2[1])};
                 }
             }

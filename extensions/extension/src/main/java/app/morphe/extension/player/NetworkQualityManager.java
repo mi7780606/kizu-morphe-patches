@@ -356,6 +356,7 @@ public final class NetworkQualityManager {
     /** Called when Theatre player closes so the next open is treated as a fresh stream start. */
     public static void onPlayerClosed() {
         if (NativeAudioModeController.isInternalModeSwitch()) return;
+        try { app.morphe.extension.channelpoints.ChannelPoints.clearActiveChannel(); } catch (Throwable ignored) {}
         audioExitGuardUntilMs = 0L;
         audioExitSeq++;
         lastLoadedStreamKey = null;

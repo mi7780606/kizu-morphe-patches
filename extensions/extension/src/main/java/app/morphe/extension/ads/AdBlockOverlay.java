@@ -42,6 +42,7 @@ final class AdBlockOverlay {
     static final String VIEW_TAG = "uyu_ad_blocked";
 
     private static final long END_GRACE_MILLIS = 5000;
+    private static final long DETACH_GRACE_MS = 400L;
     private static final int BG_COLOR = 0xFF0E0E10;
     private static final int CARD_COLOR = 0xFF18181B;
     private static final int BORDER_COLOR = 0xFF2F2F35;
@@ -56,11 +57,13 @@ final class AdBlockOverlay {
 
     private final WeakReference<Object> player;
     private final Runnable tick = this::tick;
+    private final Runnable detachCleanup = this::finishIfStillDetached;
     private WeakReference<View> lastRenderView = new WeakReference<>(null);
     private long startTime;
     private long endTime;
     private long lastDisplayedSeconds = -2L;
     private boolean detachedFromWindow;
+    private boolean wasAlreadyMuted;
     private View view;
     private TextView remaining;
     private View progressFill;
@@ -84,12 +87,14 @@ final class AdBlockOverlay {
             anyActive = true;
             adBreak.startTime = now;
             adBreak.endTime = now + (long) (fallbackSec * 1000);
+            adBreak.wasAlreadyMuted = BlockAdsPatch.isPlayerMuted(player);
             PlayerEvents.setMuted(player, true);
         } else {
             float extendSec = adSeconds > 0 ? adSeconds : (adBreakSeconds > 0 ? adBreakSeconds : 15f);
             adBreak.endTime = Math.max(adBreak.endTime, now + (long) (extendSec * 1000));
         }
         adBreak.detachedFromWindow = false;
+        mainHandler.removeCallbacks(adBreak.detachCleanup);
         if (renderView != null) {
             adBreak.lastRenderView = new WeakReference<>(renderView);
         }
@@ -119,12 +124,13 @@ final class AdBlockOverlay {
             return;
         }
         adBreak.detachedFromWindow = false;
+        mainHandler.removeCallbacks(adBreak.detachCleanup);
         if (renderView != null) {
             adBreak.lastRenderView = new WeakReference<>(renderView);
         }
         adBreak.endTime = Math.max(adBreak.endTime, now + 12_000L);
         PlayerEvents.setMuted(player, true);
-        if (adBreak.view == null || adBreak.view.getParent() == null) {
+        if (adBreak.view == null || adBreak.view.getParent() == null || !adBreak.view.isAttachedToWindow()) {
             adBreak.cover(renderView);
         } else if (adBreak.view.getParent() instanceof ViewGroup group) {
             adBreak.maybeStartBypassOverlay(group);
@@ -138,6 +144,10 @@ final class AdBlockOverlay {
     }
 
     static void endAll() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(AdBlockOverlay::endAll);
+            return;
+        }
         if (breaks.isEmpty()) {
             anyActive = false;
             return;
@@ -183,29 +193,19 @@ final class AdBlockOverlay {
         layout.setTag(VIEW_TAG);
         layout.setBackgroundColor(BG_COLOR);
         layout.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override public void onViewAttachedToWindow(View v) {}
+            @Override public void onViewAttachedToWindow(View v) {
+                if (v == view) {
+                    detachedFromWindow = false;
+                    mainHandler.removeCallbacks(detachCleanup);
+                    tick();
+                }
+            }
+
             @Override public void onViewDetachedFromWindow(View v) {
                 detachedFromWindow = true;
                 mainHandler.removeCallbacks(tick);
-                Object current = player.get();
-                if (current != null && breaks.get(current) == AdBlockOverlay.this) {
-                    breaks.remove(current);
-                    anyActive = !breaks.isEmpty();
-                    try { PlayerEvents.setMuted(current, false); } catch (Throwable ignored) {}
-                }
-                try { AdBypassOverlayPlayer.stopFromDetach(current); } catch (Throwable ignored) {}
-                final View detachedView = view;
-                view = null;
-                remaining = null;
-                progressFill = null;
-                if (detachedView != null) {
-                    mainHandler.post(() -> {
-                        ViewParent p = detachedView.getParent();
-                        if (p instanceof ViewGroup g && g.isAttachedToWindow()) {
-                            try { g.removeView(detachedView); } catch (Throwable ignored) {}
-                        }
-                    });
-                }
+                mainHandler.removeCallbacks(detachCleanup);
+                mainHandler.postDelayed(detachCleanup, DETACH_GRACE_MS);
             }
         });
 
@@ -300,8 +300,25 @@ final class AdBlockOverlay {
         mainHandler.postDelayed(tick, nextDelay);
     }
 
+    private void finishIfStillDetached() {
+        if (!detachedFromWindow) return;
+        View currentView = view;
+        if (currentView != null && currentView.isAttachedToWindow()) {
+            detachedFromWindow = false;
+            tick();
+            return;
+        }
+        Object current = player.get();
+        if (current != null && breaks.get(current) == this) {
+            breaks.remove(current);
+            anyActive = !breaks.isEmpty();
+        }
+        finish(true);
+    }
+
     private void finish(boolean fromDetach) {
         mainHandler.removeCallbacks(tick);
+        mainHandler.removeCallbacks(detachCleanup);
         Object current = player.get();
         try {
             if (fromDetach) {
@@ -310,9 +327,22 @@ final class AdBlockOverlay {
                 AdBypassOverlayPlayer.stop(current);
             }
         } catch (Throwable ignored) {}
-        if (current != null) PlayerEvents.setMuted(current, false);
+        if (current != null && !wasAlreadyMuted && !BlockAdsPatch.isNativePlaybackSuppressed()) {
+            try { PlayerEvents.setMuted(current, false); } catch (Throwable ignored) {}
+        }
         if (!fromDetach) {
             removeView();
+        } else if (view != null) {
+            final View detachedView = view;
+            view = null;
+            remaining = null;
+            progressFill = null;
+            mainHandler.post(() -> {
+                ViewParent p = detachedView.getParent();
+                if (p instanceof ViewGroup g && g.isAttachedToWindow()) {
+                    try { g.removeView(detachedView); } catch (Throwable ignored) {}
+                }
+            });
         }
         Utils.logInfo("Ad break ended");
     }

@@ -18,15 +18,19 @@ import java.lang.reflect.Proxy;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import app.morphe.extension.KizuRuntime;
@@ -95,7 +99,7 @@ public final class StreamProxy {
         if (usherUri == null) return null;
         try {
             if (!Settings.BLOCK_ADS.get()) return usherUri;
-            return override(usherUri);
+            return override(usherUri, false);
         } catch (Throwable ignored) {
             return usherUri;
         }
@@ -153,6 +157,17 @@ public final class StreamProxy {
     }
 
     static Uri override(Uri usherUri) {
+        return override(usherUri, true);
+    }
+
+    private static Uri override(Uri usherUri, boolean registerFallback) {
+        if (usherUri == null) return null;
+        String usherHost = usherUri.getHost();
+        String usherPath = usherUri.getPath();
+        if (usherHost == null || !isTwitchUsherHost(usherHost)
+                || usherPath == null || !usherPath.toLowerCase(Locale.ROOT).contains("/api/channel/hls/")) {
+            return usherUri;
+        }
         String proxy = Settings.ADS_PROXY_URL.get().trim();
         if (proxy.isEmpty() || "off".equalsIgnoreCase(proxy)) {
             return usherUri;
@@ -177,17 +192,49 @@ public final class StreamProxy {
         String name = Uri.encode(normalizedChannel);
         String url = proxy.contains(CHANNEL_PLACEHOLDER)
                 ? proxy.replace(CHANNEL_PLACEHOLDER, name)
-                : proxy + name + DEFAULT_QUERY;
+                : buildProxyUrlWithoutPlaceholder(proxy, name);
         Uri uri = Uri.parse(url);
         String scheme = uri.getScheme();
-        if (!("https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme)) || uri.getHost() == null) {
-            Utils.logInfo("Proxy URL is not a web address: " + proxy);
+        String host = uri.getHost();
+        if (host == null || !("https".equalsIgnoreCase(scheme)
+                || ("http".equalsIgnoreCase(scheme) && isLoopbackHost(host)))) {
+            Utils.logInfo("Proxy URL rejected (requires https): " + proxy);
             return usherUri;
         }
 
-        originals.put(uri.toString(), usherUri);
-        Utils.logInfo("Loading " + normalizedChannel + " through the proxy " + uri.getHost());
+        if (registerFallback) {
+            originals.put(uri.toString(), usherUri);
+        }
+        Utils.logInfo("Loading " + normalizedChannel + " through the proxy " + host);
         return uri;
+    }
+
+    private static boolean isTwitchUsherHost(String host) {
+        String lower = host.toLowerCase(Locale.ROOT);
+        return "ttvnw.net".equals(lower) || lower.endsWith(".ttvnw.net");
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        return "127.0.0.1".equals(host) || "localhost".equalsIgnoreCase(host) || "::1".equals(host);
+    }
+
+    private static String buildProxyUrlWithoutPlaceholder(String proxy, String encodedChannel) {
+        int qIdx = proxy.indexOf('?');
+        String base = qIdx >= 0 ? proxy.substring(0, qIdx) : proxy;
+        String existingQuery = qIdx >= 0 ? proxy.substring(qIdx + 1) : "";
+        StringBuilder sb = new StringBuilder(base);
+        if (!base.endsWith("/")) sb.append('/');
+        sb.append(encodedChannel);
+        if (existingQuery.isEmpty()) {
+            sb.append(DEFAULT_QUERY);
+        } else {
+            sb.append('?').append(existingQuery);
+            if (!existingQuery.endsWith("&") && !existingQuery.endsWith("?")) {
+                sb.append('&');
+            }
+            sb.append(DEFAULT_QUERY.substring(1));
+        }
+        return sb.toString();
     }
 
     /**
@@ -211,26 +258,28 @@ public final class StreamProxy {
             }
             if (tokenJson == null) return false;
 
-            boolean subscriber = tokenJson.optBoolean("subscriber", false);
-            boolean hideAds = tokenJson.optBoolean("hide_ads", false);
-            boolean turbo = tokenJson.optBoolean("turbo", false);
-            boolean privileged = tokenJson.optBoolean("privileged", false);
-            boolean adFree = tokenJson.optBoolean("ad_free", false);
-            boolean showAdsOff = tokenJson.has("show_ads") && !tokenJson.optBoolean("show_ads", true);
-            boolean serverAdsOff = tokenJson.has("server_ads") && !tokenJson.optBoolean("server_ads", true);
+            boolean subscriber = optNonNullBoolean(tokenJson, "subscriber", false);
+            boolean hideAds = optNonNullBoolean(tokenJson, "hide_ads", false);
+            boolean turbo = optNonNullBoolean(tokenJson, "turbo", false);
+            boolean privileged = optNonNullBoolean(tokenJson, "privileged", false);
+            boolean adFree = optNonNullBoolean(tokenJson, "ad_free", false);
+            boolean showAdsOff = tokenJson.has("show_ads") && !tokenJson.isNull("show_ads")
+                    && !tokenJson.optBoolean("show_ads", true);
+            boolean serverAdsOff = tokenJson.has("server_ads") && !tokenJson.isNull("server_ads")
+                    && !tokenJson.optBoolean("server_ads", true);
 
-            String role = tokenJson.optString("role", "").trim().toLowerCase(Locale.ROOT);
+            String role = optNonNullString(tokenJson, "role").toLowerCase(Locale.ROOT);
             boolean privilegedRole = "broadcaster".equals(role)
                     || "staff".equals(role)
                     || "admin".equals(role)
                     || "global_mod".equals(role);
 
             boolean chanSubActive = false;
-            JSONObject chansub = tokenJson.optJSONObject("chansub");
+            JSONObject chansub = tokenJson.isNull("chansub") ? null : tokenJson.optJSONObject("chansub");
             if (chansub != null) {
-                if (chansub.optBoolean("subscribed", false)
-                        || chansub.optBoolean("is_sub", false)
-                        || !chansub.optString("tier", "").trim().isEmpty()) {
+                if (optNonNullBoolean(chansub, "subscribed", false)
+                        || optNonNullBoolean(chansub, "is_sub", false)
+                        || !optNonNullString(chansub, "tier").isEmpty()) {
                     chanSubActive = true;
                 }
             }
@@ -298,6 +347,21 @@ public final class StreamProxy {
         }
     }
 
+    private static String optNonNullString(JSONObject obj, String key) {
+        if (obj == null || key == null || !obj.has(key) || obj.isNull(key)) {
+            return "";
+        }
+        String val = obj.optString(key, "").trim();
+        return "null".equalsIgnoreCase(val) ? "" : val;
+    }
+
+    private static boolean optNonNullBoolean(JSONObject obj, String key, boolean fallback) {
+        if (obj == null || key == null || !obj.has(key) || obj.isNull(key)) {
+            return fallback;
+        }
+        return obj.optBoolean(key, fallback);
+    }
+
     private static boolean isChannelSubscribed(String normalizedChannel) {
         try {
             long now = System.currentTimeMillis();
@@ -308,9 +372,12 @@ public final class StreamProxy {
             String authToken = KizuRuntime.readAuthToken(Utils.getContext());
             if (authToken.isEmpty()) return false;
 
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                try { submitSubCheck(normalizedChannel, authToken); } catch (Throwable ignored) {}
+                return false;
+            }
             FutureTask<Boolean> task = submitSubCheck(normalizedChannel, authToken);
-            long timeoutMs = Looper.myLooper() == Looper.getMainLooper() ? WAIT_MAIN_MS : WAIT_BG_MS;
-            Boolean result = task.get(timeoutMs, TimeUnit.MILLISECONDS);
+            Boolean result = task.get(WAIT_BG_MS, TimeUnit.MILLISECONDS);
             return Boolean.TRUE.equals(result);
         } catch (Throwable ignored) {
             return false;
@@ -342,7 +409,13 @@ public final class StreamProxy {
             }
         }
         if (shouldExecute) {
-            KizuRuntime.ioExecutor().execute(task);
+            try {
+                KizuRuntime.ioExecutor().execute(task);
+            } catch (Throwable t) {
+                IN_FLIGHT_SUB_CHECKS.remove(normalizedChannel, task);
+                task.cancel(false);
+                throw t;
+            }
         }
         return task;
     }
@@ -401,10 +474,10 @@ public final class StreamProxy {
                 return false;
             }
 
-            JSONObject sub = self.optJSONObject("subscriptionBenefit");
+            JSONObject sub = self.isNull("subscriptionBenefit") ? null : self.optJSONObject("subscriptionBenefit");
             boolean subscribed = sub != null
-                    && (!sub.optString("id", "").trim().isEmpty()
-                    || !sub.optString("tier", "").trim().isEmpty());
+                    && (!optNonNullString(sub, "id").isEmpty()
+                    || !optNonNullString(sub, "tier").isEmpty());
             cacheSubscription(normalizedChannel, subscribed, SUB_CACHE_TTL_MS);
             return subscribed;
         } catch (Throwable ignored) {
@@ -447,23 +520,30 @@ public final class StreamProxy {
     }
 
     private static Object fallbackListener(Object mediaPlayer, Uri original, Object listener) {
-        Class<?>[] interfaces = listener.getClass().getInterfaces();
-        if (interfaces.length == 0) return null;
+        Class<?>[] interfaces = collectAllInterfaces(listener.getClass());
+        if (!hasExpectedIvsListenerInterface(interfaces)) return null;
+        final AtomicBoolean fallbackTriggered = new AtomicBoolean(false);
+        final AtomicBoolean playbackSucceeded = new AtomicBoolean(false);
         return Proxy.newProxyInstance(listener.getClass().getClassLoader(), interfaces, (proxy, method, args) -> {
             if (method.getDeclaringClass() == Object.class) return objectMethod(proxy, method, args, listener);
-            if (method.getName().equals("onError")) {
-                Utils.logInfo("Proxy failed: " + errorMessage(args));
-                MAIN_HANDLER.post(() -> {
-                    Activity activity = Utils.getCurrentActivity();
-                    if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
-                        TwitchUi.showSnackbar(activity, "Proxy failed", null, 2000L);
-                    } else {
-                        Context context = Utils.getContext();
-                        if (context != null) Toast.makeText(context, "Proxy failed", Toast.LENGTH_SHORT).show();
-                    }
-                    PlayerEvents.preload(mediaPlayer, original, listener);
-                });
-                return null;
+            String name = method.getName();
+            if ("onError".equals(name)) {
+                if (!playbackSucceeded.get() && fallbackTriggered.compareAndSet(false, true)) {
+                    Utils.logInfo("Proxy failed: " + errorMessage(args));
+                    MAIN_HANDLER.post(() -> {
+                        Activity activity = Utils.getCurrentActivity();
+                        if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+                            TwitchUi.showSnackbar(activity, "Proxy failed", null, 2000L);
+                        } else {
+                            Context context = Utils.getContext();
+                            if (context != null) Toast.makeText(context, "Proxy failed", Toast.LENGTH_SHORT).show();
+                        }
+                        PlayerEvents.preload(mediaPlayer, original, listener);
+                    });
+                    return null;
+                }
+            } else {
+                playbackSucceeded.set(true);
             }
             try {
                 return method.invoke(listener, args);
@@ -471,6 +551,33 @@ public final class StreamProxy {
                 throw ex.getCause() != null ? ex.getCause() : ex;
             }
         });
+    }
+
+    private static Class<?>[] collectAllInterfaces(Class<?> start) {
+        LinkedHashSet<Class<?>> visited = new LinkedHashSet<>();
+        Queue<Class<?>> queue = new ArrayDeque<>();
+        for (Class<?> c = start; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Class<?> iface : c.getInterfaces()) {
+                if (visited.add(iface)) queue.add(iface);
+            }
+        }
+        while (!queue.isEmpty()) {
+            Class<?> iface = queue.poll();
+            for (Class<?> superIface : iface.getInterfaces()) {
+                if (visited.add(superIface)) queue.add(superIface);
+            }
+        }
+        return visited.toArray(new Class<?>[0]);
+    }
+
+    private static boolean hasExpectedIvsListenerInterface(Class<?>[] interfaces) {
+        if (interfaces == null || interfaces.length == 0) return false;
+        for (Class<?> iface : interfaces) {
+            if (iface.getName().startsWith("com.amazonaws.ivs.player.")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String errorMessage(Object[] args) {

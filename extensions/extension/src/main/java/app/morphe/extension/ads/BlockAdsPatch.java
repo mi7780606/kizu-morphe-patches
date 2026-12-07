@@ -13,6 +13,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import app.morphe.extension.Utils;
 import app.morphe.extension.channelpoints.ChannelPoints;
@@ -50,9 +51,9 @@ public final class BlockAdsPatch {
     private static final Set<Object> suppressedPortalHolders =
             Collections.newSetFromMap(new WeakHashMap<>());
 
-    private static volatile int suppressionMask;
+    private static final AtomicInteger suppressionMask = new AtomicInteger();
     private static volatile boolean mutedBySuppression;
-    private static volatile int resumeGeneration;
+    private static final AtomicInteger resumeGeneration = new AtomicInteger();
     private static volatile String lastLiveChannelLogin;
     private static volatile String lastVodChannelLogin;
     private static volatile boolean lastStreamIsLive = true;
@@ -61,7 +62,13 @@ public final class BlockAdsPatch {
     }
 
     public static boolean isNativePlaybackSuppressed() {
-        return suppressionMask != 0;
+        return suppressionMask.get() != 0;
+    }
+
+    static boolean isPlayerMuted(Object player) {
+        if (player == null) return false;
+        if (readBooleanField(player, "k", false)) return true;
+        return invokeFloatGetter(player, "getVolume", 1f) <= 0.01f;
     }
 
     public static boolean isCurrentStreamVod() {
@@ -70,7 +77,7 @@ public final class BlockAdsPatch {
 
     /** Clears an owner's suppression bit synchronously on any thread before UI/player callbacks run. */
     public static void clearSuppressionBitImmediate(int owner) {
-        suppressionMask &= ~owner;
+        suppressionMask.getAndUpdate(m -> m & ~owner);
     }
 
     /**
@@ -78,14 +85,18 @@ public final class BlockAdsPatch {
      * ({@code Lska} Classic/Mini-player AND {@code Lqzq}/{@code Lxqt} Vertical/Portal player).
      */
     public static void acquireNativeSuppression(int owner) {
-        suppressionMask |= owner;
-        resumeGeneration++;
+        suppressionMask.getAndUpdate(m -> m | owner);
+        resumeGeneration.incrementAndGet();
         runOnMain(BlockAdsPatch::enforceNativeSuppressionNow);
     }
 
     /** Re-enforces pause + mute immediately if any mode currently owns native suppression. */
     public static void enforceNativeSuppressionNow() {
-        if (suppressionMask == 0) return;
+        if (suppressionMask.get() == 0) return;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post(BlockAdsPatch::enforceNativeSuppressionNow);
+            return;
+        }
         try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
         try { AdBlockOverlay.endAll(); } catch (Throwable ignored) {}
 
@@ -115,14 +126,14 @@ public final class BlockAdsPatch {
      * Always restores unmuted state if Kizu muted the player, preventing stuck-muted streams.
      */
     public static void releaseNativeSuppression(int owner, boolean resumePlayback) {
-        suppressionMask &= ~owner;
-        if (suppressionMask != 0) {
+        int remaining = suppressionMask.updateAndGet(m -> m & ~owner);
+        if (remaining != 0) {
             return;
         }
-        final int gen = ++resumeGeneration;
+        final int gen = resumeGeneration.incrementAndGet();
         final boolean fromAudioOnly = (owner & SUPPRESS_AUDIO_ONLY) != 0;
         runOnMain(() -> {
-            if (suppressionMask != 0 || gen != resumeGeneration) return;
+            if (suppressionMask.get() != 0 || gen != resumeGeneration.get()) return;
             restoreNativeMuteState();
             if (!resumePlayback) return;
             if (!fromAudioOnly && !hasVisibleNativePlayerView()) return;
@@ -132,7 +143,7 @@ public final class BlockAdsPatch {
             resumePortalPlayers();
 
             mainHandler.postDelayed(() -> {
-                if (suppressionMask != 0 || gen != resumeGeneration || BackgroundAudioPlayer.isActive()) return;
+                if (suppressionMask.get() != 0 || gen != resumeGeneration.get() || BackgroundAudioPlayer.isActive()) return;
                 String state = DanmakuPatch.getLastPlayerStateName();
                 if (!"PLAYING".equals(state)) {
                     boolean reloadNow = lastStreamIsLive && ("STOPPED".equals(state) || "IDLE".equals(state));
@@ -143,7 +154,7 @@ public final class BlockAdsPatch {
             }, 420L);
 
             mainHandler.postDelayed(() -> {
-                if (suppressionMask != 0 || gen != resumeGeneration || BackgroundAudioPlayer.isActive()) return;
+                if (suppressionMask.get() != 0 || gen != resumeGeneration.get() || BackgroundAudioPlayer.isActive()) return;
                 String state = DanmakuPatch.getLastPlayerStateName();
                 if ("PAUSED".equals(state) || "STOPPED".equals(state)) {
                     triggerNativeResumeOnce(false);
@@ -268,14 +279,14 @@ public final class BlockAdsPatch {
     public static void registerPortalPlayerManager(Object qzq) {
         if (qzq != null) {
             portalPlayerManager = new WeakReference<>(qzq);
-            if (suppressionMask != 0) {
+            if (suppressionMask.get() != 0) {
                 runOnMain(BlockAdsPatch::suppressPortalPlayers);
             }
         }
     }
 
     public static void onPortalPlayerStateChanged(Object nzqListener, Object ivsState) {
-        if (suppressionMask == 0 || nzqListener == null || ivsState == null) return;
+        if (suppressionMask.get() == 0 || nzqListener == null || ivsState == null) return;
         String st = ivsState.toString();
         if ("PLAYING".equals(st) || "READY".equals(st)) {
             runOnMain(BlockAdsPatch::suppressPortalPlayers);
@@ -508,7 +519,7 @@ public final class BlockAdsPatch {
             if (player != null) {
                 lastEventPlayer = new WeakReference<>(player);
                 try { NetworkQualityManager.onNativePlayerEvent(player); } catch (Throwable ignored) {}
-                if (suppressionMask != 0) {
+                if (suppressionMask.get() != 0) {
                     boolean alreadyUserMuted = readBooleanField(player, "k", false);
                     if (!alreadyUserMuted) mutedBySuppression = true;
                     try { PlayerEvents.setMuted(player, true); } catch (Throwable ignored) {}
@@ -662,7 +673,7 @@ public final class BlockAdsPatch {
                     lastVodChannelLogin = parsedChan != null ? parsedChan : ChannelPoints.currentChannelLogin();
                     try { BackgroundAudioPlayer.onNativeStreamChanged(null); } catch (Throwable ignored) {}
                     try { AdBypassOverlayPlayer.stopAll(); } catch (Throwable ignored) {}
-                    if (suppressionMask != 0) {
+                    if (suppressionMask.get() != 0) {
                         runOnMain(BlockAdsPatch::enforceNativeSuppressionNow);
                     }
                     return;
@@ -680,7 +691,7 @@ public final class BlockAdsPatch {
                 }
             } catch (Throwable ignored) {}
         }
-        if (suppressionMask != 0) {
+        if (suppressionMask.get() != 0) {
             runOnMain(BlockAdsPatch::enforceNativeSuppressionNow);
         }
     }

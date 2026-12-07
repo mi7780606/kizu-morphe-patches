@@ -12,8 +12,11 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -32,8 +35,13 @@ public final class PredictionBetter {
     private static final String GQL_URL = "https://gql.twitch.tv/gql";
     private static final String CLIENT_ID = "kd1unb4b3q4t58fwlpcbzcbnm76a8fp";
 
+    private static final String DONE_PREFS = "kizu_prediction_cache";
+    private static final String DONE_KEY = "done_event_ids";
+    private static final int DONE_LIMIT = 200;
+
     private static final String EVENTS_QUERY =
             "query CommunityPointsPredictionQuery($id: ID!) { user(id: $id) { channel {"
+            + " self { recentPredictions { event { id } } }"
             + " activePredictionEvents { id status createdAt predictionWindowSeconds title"
             + " outcomes { id title } } } } }";
 
@@ -42,12 +50,13 @@ public final class PredictionBetter {
             + " makePrediction(input: $input) { error { code maxPointsPerEvent userPointsSpent }"
             + " prediction { id points outcome { id } } } }";
 
-    private static final Set<String> DONE = Collections.newSetFromMap(
+    private static final Set<String> DONE = Collections.synchronizedSet(Collections.newSetFromMap(
             new LinkedHashMap<String, Boolean>() {
                 @Override protected boolean removeEldestEntry(Map.Entry<String, Boolean> e) {
-                    return size() > 200;
+                    return size() > DONE_LIMIT;
                 }
-            });
+            }));
+    private static volatile boolean doneCacheLoaded;
 
     private static Context appContext;
     private static ScheduledFuture<?> pollFuture;
@@ -113,14 +122,32 @@ public final class PredictionBetter {
         JSONObject data = res.optJSONObject("data");
         JSONObject user = data == null ? null : data.optJSONObject("user");
         JSONObject channel = user == null ? null : user.optJSONObject("channel");
-        JSONArray events = channel == null ? null : channel.optJSONArray("activePredictionEvents");
+        if (channel == null) return;
+
+        Set<String> alreadyBet = new HashSet<>();
+        JSONObject self = channel.optJSONObject("self");
+        JSONArray recent = self == null ? null : self.optJSONArray("recentPredictions");
+        if (recent != null) {
+            for (int i = 0; i < recent.length(); i++) {
+                JSONObject p = recent.optJSONObject(i);
+                JSONObject pEvent = p == null ? null : p.optJSONObject("event");
+                String eid = pEvent == null ? "" : pEvent.optString("id", "");
+                if (!eid.isEmpty() && !"null".equals(eid)) {
+                    alreadyBet.add(eid);
+                    markDone(context, eid);
+                }
+            }
+        }
+
+        JSONArray events = channel.optJSONArray("activePredictionEvents");
         if (events == null) return;
 
         for (int i = 0; i < events.length(); i++) {
             JSONObject ev = events.optJSONObject(i);
             if (ev == null) continue;
             String eventId = ev.optString("id", "");
-            if (eventId.isEmpty() || DONE.contains(eventId)) continue;
+            if (eventId.isEmpty() || "null".equals(eventId)) continue;
+            if (alreadyBet.contains(eventId) || isDone(context, eventId)) continue;
             if (!"ACTIVE".equalsIgnoreCase(ev.optString("status", ""))) continue;
             JSONArray outcomes = ev.optJSONArray("outcomes");
             if (outcomes == null || outcomes.length() == 0) continue;
@@ -130,23 +157,30 @@ public final class PredictionBetter {
             JSONObject outcome = outcomes.optJSONObject(index - 1);
             if (outcome == null) continue;
             int points = Math.max(1, KizuSettings.PREDICTION_POINTS.get());
-            bet(token, eventId, outcome.optString("id", ""), points);
+            bet(context, token, eventId, outcome.optString("id", ""), points);
         }
     }
 
-    private static void bet(String token, String eventId, String outcomeId, int points) throws Exception {
+    private static void bet(Context context, String token, String eventId, String outcomeId, int points) throws Exception {
         if (outcomeId.isEmpty()) return;
+        String txId = UUID.nameUUIDFromBytes(("kizu-pred:" + eventId).getBytes(StandardCharsets.UTF_8)).toString();
         JSONObject input = new JSONObject()
                 .put("eventID", eventId)
                 .put("outcomeID", outcomeId)
                 .put("points", points)
-                .put("transactionID", UUID.randomUUID().toString());
+                .put("transactionID", txId);
         JSONObject req = new JSONObject()
                 .put("operationName", "MakeCommunityPointsPredictionMutation")
                 .put("variables", new JSONObject().put("input", input))
                 .put("query", BET_MUTATION);
         JSONObject res = parse(post(token, req.toString()));
         if (res == null) return;
+        JSONArray gqlErrors = res.optJSONArray("errors");
+        if (gqlErrors != null && gqlErrors.length() > 0) {
+            Log.i(TAG, "bet gql errors event=" + eventId + " count=" + gqlErrors.length());
+            markDone(context, eventId);
+            return;
+        }
         JSONObject data = res.optJSONObject("data");
         JSONObject mp = data == null ? null : data.optJSONObject("makePrediction");
         if (mp == null) return;
@@ -157,16 +191,64 @@ public final class PredictionBetter {
             int spent = err.optInt("userPointsSpent", 0);
             if (max > 0 && points > max - spent && max - spent > 0 && !"DUPLICATE_PREDICTION".equals(code)) {
                 Log.i(TAG, "retry with max " + (max - spent));
-                DONE.add(eventId);
-                bet(token, eventId, outcomeId, max - spent);
+                markDone(context, eventId);
+                bet(context, token, eventId, outcomeId, max - spent);
                 return;
             }
             Log.i(TAG, "bet error " + code + " event=" + eventId);
-            DONE.add(eventId);
+            markDone(context, eventId);
             return;
         }
-        DONE.add(eventId);
+        markDone(context, eventId);
         Log.i(TAG, "bet ok event=" + eventId + " points=" + points);
+    }
+
+    private static boolean isDone(Context context, String eventId) {
+        ensureDoneCacheLoaded(context);
+        return DONE.contains(eventId);
+    }
+
+    private static void markDone(Context context, String eventId) {
+        if (eventId == null || eventId.isEmpty()) return;
+        ensureDoneCacheLoaded(context);
+        boolean added;
+        JSONArray snapshot = null;
+        synchronized (DONE) {
+            added = DONE.add(eventId);
+            if (added && context != null) {
+                snapshot = new JSONArray();
+                for (String id : DONE) snapshot.put(id);
+            }
+        }
+        if (snapshot != null && context != null) {
+            try {
+                context.getSharedPreferences(DONE_PREFS, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString(DONE_KEY, snapshot.toString())
+                        .apply();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void ensureDoneCacheLoaded(Context context) {
+        if (doneCacheLoaded || context == null) return;
+        synchronized (DONE) {
+            if (doneCacheLoaded) return;
+            doneCacheLoaded = true;
+            try {
+                String raw = context.getSharedPreferences(DONE_PREFS, Context.MODE_PRIVATE)
+                        .getString(DONE_KEY, "");
+                if (raw != null && !raw.isEmpty()) {
+                    JSONArray arr = new JSONArray(raw);
+                    List<String> ids = new ArrayList<>(arr.length());
+                    for (int i = 0; i < arr.length(); i++) {
+                        String id = arr.optString(i, "");
+                        if (!id.isEmpty() && !"null".equals(id)) ids.add(id);
+                    }
+                    for (String id : ids) DONE.add(id);
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static String post(String token, String body) {
