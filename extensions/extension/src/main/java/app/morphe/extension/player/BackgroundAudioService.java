@@ -222,8 +222,9 @@ public final class BackgroundAudioService extends Service {
             mediaSession.setCallback(new MediaSession.Callback() {
                 @Override
                 public void onPlay() {
-                    requestAudioFocus();
-                    BackgroundAudioPlayer.setPaused(false);
+                    if (requestAudioFocus()) {
+                        BackgroundAudioPlayer.setPaused(false);
+                    }
                     updateMediaSessionAndNotification();
                 }
 
@@ -255,8 +256,8 @@ public final class BackgroundAudioService extends Service {
         }
     }
 
-    private void requestAudioFocus() {
-        if (audioManager == null) return;
+    private boolean requestAudioFocus() {
+        if (audioManager == null) return true;
         try {
             if (Build.VERSION.SDK_INT >= 26) {
                 if (focusRequest == null) {
@@ -273,16 +274,22 @@ public final class BackgroundAudioService extends Service {
                 int result = audioManager.requestAudioFocus(focusRequest);
                 if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                     pausedByFocusLoss = false;
+                    return true;
                 } else if (result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
                     pausedByFocusLoss = true;
                     BackgroundAudioPlayer.setPaused(true);
+                    return false;
                 } else {
                     pausedByFocusLoss = false;
                     Log.w(TAG, "AudioFocus request denied: result=" + result);
                     BackgroundAudioPlayer.setPaused(true);
+                    return false;
                 }
             }
-        } catch (Throwable ignored) {}
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private void abandonAudioFocus() {

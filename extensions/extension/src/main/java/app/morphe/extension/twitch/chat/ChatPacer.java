@@ -151,7 +151,7 @@ public final class ChatPacer {
             s.queue.addLast(new Item(list.get(i), due));
         }
         trimQueueToLatest(s, FLOOD_MAX_BATCH, now);
-        s.lastDue = Math.max(now, due);
+        s.lastDue = s.queue.isEmpty() ? now : s.queue.peekLast().due;
     }
 
     private static void trimQueueToLatest(State s, int maxItems, long now) {

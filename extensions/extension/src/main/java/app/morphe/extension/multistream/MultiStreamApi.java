@@ -234,7 +234,11 @@ public final class MultiStreamApi {
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     String loc = conn.getHeaderField("Location");
                     if (loc == null || loc.trim().isEmpty()) return null;
-                    currentUrl = java.net.URI.create(currentUrl).resolve(loc.trim()).toString();
+                    java.net.URI resolved = java.net.URI.create(currentUrl).resolve(loc.trim());
+                    if (!resolved.isAbsolute()) return null;
+                    String nextUrl = resolved.toString();
+                    if (!isAllowedHlsUrl(nextUrl)) return null;
+                    currentUrl = nextUrl;
                     continue;
                 }
                 if (code != 200) return null;
@@ -261,9 +265,12 @@ public final class MultiStreamApi {
                                 || lower.contains("audio_only");
                     } else if (!line.startsWith("#")) {
                         if (nextIsAudioOnly) {
-                            String candidate = java.net.URI.create(currentUrl).resolve(line).toString();
-                            if (isAllowedHlsUrl(candidate)) {
-                                return Uri.parse(candidate);
+                            java.net.URI resolved = java.net.URI.create(currentUrl).resolve(line);
+                            if (resolved.isAbsolute()) {
+                                String candidate = resolved.toString();
+                                if (isAllowedHlsUrl(candidate)) {
+                                    return Uri.parse(candidate);
+                                }
                             }
                         }
                         nextIsAudioOnly = false;
@@ -289,8 +296,12 @@ public final class MultiStreamApi {
             String lowerHost = host.toLowerCase(Locale.ROOT);
             boolean isHttps = "https".equalsIgnoreCase(scheme);
             boolean isLoopbackHttp = "http".equalsIgnoreCase(scheme)
-                    && ("127.0.0.1".equals(lowerHost) || "localhost".equals(lowerHost) || "::1".equals(lowerHost));
-            if (!isHttps && !isLoopbackHttp) return false;
+                    && ("127.0.0.1".equals(lowerHost)
+                    || "localhost".equals(lowerHost)
+                    || "::1".equals(lowerHost)
+                    || "[::1]".equals(lowerHost));
+            if (isLoopbackHttp) return true;
+            if (!isHttps) return false;
 
             if ("ttvnw.net".equals(lowerHost) || lowerHost.endsWith(".ttvnw.net")
                     || "twitch.tv".equals(lowerHost) || lowerHost.endsWith(".twitch.tv")

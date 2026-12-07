@@ -75,7 +75,7 @@ final class MultiStreamPipOverlay {
     private int sizeIndex = 1; // Medium (56%) default
     private float currentWidthRatio = WIDTH_RATIOS[1];
     private boolean danmakuEnabled = true;
-    private boolean dismissed;
+    private volatile boolean dismissed;
     private boolean lifecyclePaused;
     private boolean hiddenForSystemPip;
     private boolean hasSavedPrePipLayout;
@@ -337,7 +337,9 @@ final class MultiStreamPipOverlay {
     void dismiss() {
         if (dismissed) return;
         dismissed = true;
-        main.removeCallbacksAndMessages(null);
+        main.removeCallbacks(hideHudRunnable);
+        main.removeCallbacks(clearAdCoverRunnable);
+        main.removeCallbacks(pipSyncRunnable);
         if (activePickerDialog != null) {
             try { if (activePickerDialog.isShowing()) activePickerDialog.dismiss(); } catch (Throwable ignored) {}
             activePickerDialog = null;
@@ -428,7 +430,11 @@ final class MultiStreamPipOverlay {
         Context appCtx = act.getApplicationContext();
         KizuRuntime.ioExecutor().execute(() -> {
             MultiStreamApi.StreamLoadResult res = MultiStreamApi.fetchStreamUri(appCtx, targetLogin);
-            main.post(() -> {
+            if (dismissed) {
+                MultiStreamHlsProxy.getInstance().unregisterSession(res.proxySessionId);
+                return;
+            }
+            boolean posted = main.post(() -> {
                 if (dismissed || gen != loadGeneration || !targetLogin.equals(channelLogin)) {
                     MultiStreamHlsProxy.getInstance().unregisterSession(res.proxySessionId);
                     return;
@@ -461,6 +467,9 @@ final class MultiStreamPipOverlay {
                 }
                 player.load(res.playUri, res.directUsherUri, 480);
             });
+            if (!posted) {
+                MultiStreamHlsProxy.getInstance().unregisterSession(res.proxySessionId);
+            }
         });
     }
 

@@ -78,6 +78,7 @@ final class MultiStreamDialog {
 
     private final MultiStreamIrcClient ircClient;
     private final Runnable hideHudRunnable = this::hideHud;
+    private final Runnable openAddChannelPickerRunnable = this::openAddChannelPicker;
     private final List<Dialog> childDialogs = new ArrayList<>();
 
     private int focusedIndex = -1;
@@ -88,7 +89,7 @@ final class MultiStreamDialog {
     private boolean lastLayoutLandscape;
     private boolean danmakuEnabled = true;
     private boolean hudVisible = true;
-    private boolean dismissed;
+    private volatile boolean dismissed;
 
     MultiStreamDialog(Activity activity, List<String> initialLogins) {
         this.activityRef = new WeakReference<>(activity);
@@ -280,7 +281,7 @@ final class MultiStreamDialog {
         rootFrame.requestApplyInsets();
         showHud();
         if (promptAddIfUnderTwo && slots.size() < 2) {
-            main.postDelayed(this::openAddChannelPicker, 180L);
+            main.postDelayed(openAddChannelPickerRunnable, 180L);
         }
     }
 
@@ -321,12 +322,14 @@ final class MultiStreamDialog {
     private void cleanup() {
         if (dismissed) return;
         dismissed = true;
-        main.removeCallbacksAndMessages(null);
+        main.removeCallbacks(hideHudRunnable);
+        main.removeCallbacks(openAddChannelPickerRunnable);
         for (Dialog child : new ArrayList<>(childDialogs)) {
             try { if (child != null && child.isShowing()) child.dismiss(); } catch (Throwable ignored) {}
         }
         childDialogs.clear();
         for (StreamSlot slot : slots) {
+            main.removeCallbacks(slot.clearAdCoverRunnable);
             slot.releaseProxySession();
             slot.player.release();
             slot.danmakuView.clear();
@@ -520,12 +523,16 @@ final class MultiStreamDialog {
         if (!isActivityAlive(act)) return;
         Set<String> active = new HashSet<>();
         for (StreamSlot s : slots) active.add(s.login);
+        final Dialog[] pickerRef = new Dialog[1];
         Dialog picker = ChannelPickerSheet.show(act, "マルチ視聴に配信を追加 (" + slots.size() + "/" + MAX_SLOTS + ")",
                 active, (login, displayName) -> {
                     addSlotInternal(login, displayName, true);
                     showHud();
+                }, () -> {
+                    if (pickerRef[0] != null) childDialogs.remove(pickerRef[0]);
                 });
         if (picker != null) {
+            pickerRef[0] = picker;
             childDialogs.add(picker);
         }
     }
@@ -1224,7 +1231,11 @@ final class MultiStreamDialog {
             Context appCtx = act.getApplicationContext();
             KizuRuntime.ioExecutor().execute(() -> {
                 MultiStreamApi.StreamLoadResult res = MultiStreamApi.fetchStreamUri(appCtx, login);
-                main.post(() -> {
+                if (dismissed) {
+                    MultiStreamHlsProxy.getInstance().unregisterSession(res.proxySessionId);
+                    return;
+                }
+                boolean posted = main.post(() -> {
                     if (dismissed || gen != loadGeneration || !slots.contains(this)) {
                         MultiStreamHlsProxy.getInstance().unregisterSession(res.proxySessionId);
                         return;
@@ -1259,6 +1270,9 @@ final class MultiStreamDialog {
                     }
                     player.load(res.playUri, res.directUsherUri, targetAutoHeight);
                 });
+                if (!posted) {
+                    MultiStreamHlsProxy.getInstance().unregisterSession(res.proxySessionId);
+                }
             });
         }
 

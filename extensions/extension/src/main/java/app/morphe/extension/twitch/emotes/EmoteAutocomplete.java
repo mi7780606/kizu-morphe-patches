@@ -592,6 +592,7 @@ public final class EmoteAutocomplete {
                     popup.update(0, y, ViewGroup.LayoutParams.MATCH_PARENT, stripHeight);
                 }
             } catch (Throwable error) {
+                clearStripRow();
                 Log.w(TAG, "Could not display autocomplete strip", error);
             }
         }
@@ -620,7 +621,7 @@ public final class EmoteAutocomplete {
             EditText input = inputReference.get();
             if (input == null || !input.isAttachedToWindow()) return;
             Context context = input.getContext();
-            int imageSize = dp(context, 24f);
+            int imageSize = dp(context, 26f);
             for (int i = 0, count = stripRow.getChildCount(); i < count; i++) {
                 View child = stripRow.getChildAt(i);
                 if (!(child instanceof LinearLayout chip)) continue;
@@ -634,7 +635,9 @@ public final class EmoteAutocomplete {
                         ? iv : null;
                 if (existing != null) {
                     Drawable old = existing.getDrawable();
-                    if (old instanceof Animatable anim) anim.stop();
+                    if (old instanceof Animatable anim) {
+                        try { anim.stop(); } catch (Throwable ignored) {}
+                    }
                     existing.setImageDrawable(drawable);
                 } else {
                     ImageView image = new ImageView(context);

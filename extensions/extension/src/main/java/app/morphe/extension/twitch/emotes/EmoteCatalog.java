@@ -193,17 +193,32 @@ final class EmoteCatalog {
 
     java.util.List<Emote> getAllForChannel(String channelId) {
         java.util.LinkedHashMap<String, Emote> unique = new java.util.LinkedHashMap<>();
+        boolean sevenTvOn = EmoteSupport.providerEnabled(0);
+        boolean bttvOn = EmoteSupport.providerEnabled(1);
+        boolean ffzOn = EmoteSupport.providerEnabled(2);
         if (channelId != null) {
             ChannelState channel = getChannel(channelId, false);
             if (channel != null) {
-                for (Emote e : channel.sevenTv.emotes.values()) unique.putIfAbsent(e.name, e);
-                for (Emote e : channel.betterTtv.emotes.values()) unique.putIfAbsent(e.name, e);
-                for (Emote e : channel.ffz.emotes.values()) unique.putIfAbsent(e.name, e);
+                if (sevenTvOn) {
+                    for (Emote e : channel.sevenTv.emotes.values()) unique.putIfAbsent(e.name, e);
+                }
+                if (bttvOn) {
+                    for (Emote e : channel.betterTtv.emotes.values()) unique.putIfAbsent(e.name, e);
+                }
+                if (ffzOn) {
+                    for (Emote e : channel.ffz.emotes.values()) unique.putIfAbsent(e.name, e);
+                }
             }
         }
-        for (Emote e : globalSevenTv.emotes.values()) unique.putIfAbsent(e.name, e);
-        for (Emote e : globalBetterTtv.emotes.values()) unique.putIfAbsent(e.name, e);
-        for (Emote e : globalFfz.emotes.values()) unique.putIfAbsent(e.name, e);
+        if (sevenTvOn) {
+            for (Emote e : globalSevenTv.emotes.values()) unique.putIfAbsent(e.name, e);
+        }
+        if (bttvOn) {
+            for (Emote e : globalBetterTtv.emotes.values()) unique.putIfAbsent(e.name, e);
+        }
+        if (ffzOn) {
+            for (Emote e : globalFfz.emotes.values()) unique.putIfAbsent(e.name, e);
+        }
         return new java.util.ArrayList<>(unique.values());
     }
 

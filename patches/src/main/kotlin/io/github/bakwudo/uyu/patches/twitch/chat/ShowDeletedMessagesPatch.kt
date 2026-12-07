@@ -19,6 +19,7 @@ import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
 import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
 import io.github.bakwudo.uyu.patches.twitch.shared.Constants.COMPATIBILITY_TWITCH
 import io.github.bakwudo.uyu.patches.util.addInstructionsAtControlFlowLabel
+import io.github.bakwudo.uyu.patches.util.thisRegister
 
 private const val SUPPORT = "Lapp/morphe/extension/twitch/chat/DeletedMessagesSupport;"
 private const val SPANNED_STRING = "Landroid/text/SpannedString;"
@@ -152,15 +153,26 @@ internal val showDeletedMessagesPatch = bytecodePatch {
             if (returnIndices.isEmpty()) {
                 throw PatchException("Twitch deleted messages: span constructor has no return-void.")
             }
-            returnIndices.asReversed().forEach { retIdx ->
-                constructor.addInstructionsAtControlFlowLabel(
-                    retIdx,
-                    """
-                        invoke-static/range { p3 .. p3 }, $SUPPORT->resolveAccess(Z)Z
-                        move-result p3
-                        iput-boolean p3, p0, $accessField
-                    """.trimIndent(),
+            val thisReg = constructor.thisRegister
+            val p3Reg = thisReg + 3
+            val patchSmali = when {
+                thisReg <= 15 && p3Reg <= 15 -> """
+                    invoke-static/range { p3 .. p3 }, $SUPPORT->resolveAccess(Z)Z
+                    move-result p3
+                    iput-boolean p3, p0, $accessField
+                """.trimIndent()
+                thisReg >= 2 -> """
+                    invoke-static/range { p3 .. p3 }, $SUPPORT->resolveAccess(Z)Z
+                    move-result v0
+                    move-object/from16 v1, p0
+                    iput-boolean v0, v1, $accessField
+                """.trimIndent()
+                else -> throw PatchException(
+                    "Twitch deleted messages: span constructor registers out of 4-bit range (p0=v$thisReg, p3=v$p3Reg).",
                 )
+            }
+            returnIndices.asReversed().forEach { retIdx ->
+                constructor.addInstructionsAtControlFlowLabel(retIdx, patchSmali)
             }
         }
 

@@ -94,6 +94,11 @@ final class ChannelPickerSheet {
     private ChannelPickerSheet() {}
 
     static Dialog show(Context context, String titleText, Set<String> activeLogins, OnChannelPicked callback) {
+        return show(context, titleText, activeLogins, callback, null);
+    }
+
+    static Dialog show(Context context, String titleText, Set<String> activeLogins,
+                       OnChannelPicked callback, Runnable onDismiss) {
         if (context == null || callback == null) return null;
         Activity hostAct = Utils.findActivity(context);
         if (hostAct != null && (hostAct.isFinishing() || hostAct.isDestroyed())) return null;
@@ -345,6 +350,9 @@ final class ChannelPickerSheet {
             if (pendingDebounce[0] != null) {
                 MAIN.removeCallbacks(pendingDebounce[0]);
                 pendingDebounce[0] = null;
+            }
+            if (onDismiss != null) {
+                try { onDismiss.run(); } catch (Throwable ignored) {}
             }
         });
 

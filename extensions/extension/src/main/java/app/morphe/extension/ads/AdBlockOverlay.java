@@ -63,6 +63,7 @@ final class AdBlockOverlay {
     private long endTime;
     private long lastDisplayedSeconds = -2L;
     private boolean detachedFromWindow;
+    private boolean finished;
     private boolean wasAlreadyMuted;
     private View view;
     private TextView remaining;
@@ -202,6 +203,7 @@ final class AdBlockOverlay {
             }
 
             @Override public void onViewDetachedFromWindow(View v) {
+                if (v != view || finished) return;
                 detachedFromWindow = true;
                 mainHandler.removeCallbacks(tick);
                 mainHandler.removeCallbacks(detachCleanup);
@@ -301,7 +303,7 @@ final class AdBlockOverlay {
     }
 
     private void finishIfStillDetached() {
-        if (!detachedFromWindow) return;
+        if (finished || !detachedFromWindow) return;
         View currentView = view;
         if (currentView != null && currentView.isAttachedToWindow()) {
             detachedFromWindow = false;
@@ -309,14 +311,17 @@ final class AdBlockOverlay {
             return;
         }
         Object current = player.get();
-        if (current != null && breaks.get(current) == this) {
-            breaks.remove(current);
-            anyActive = !breaks.isEmpty();
+        if (current == null || breaks.get(current) != this) {
+            return;
         }
+        breaks.remove(current);
+        anyActive = !breaks.isEmpty();
         finish(true);
     }
 
     private void finish(boolean fromDetach) {
+        if (finished) return;
+        finished = true;
         mainHandler.removeCallbacks(tick);
         mainHandler.removeCallbacks(detachCleanup);
         Object current = player.get();

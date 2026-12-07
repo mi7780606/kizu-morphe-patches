@@ -430,6 +430,15 @@ public final class TvBet {
                                 refreshBtn.setEnabled(true);
                                 refreshBtn.setText("更新");
                             }
+                            if (existingRoot != null) {
+                                View betView = existingRoot.findViewWithTag("kizu_bet_btn");
+                                if (betView instanceof TextView betTv) {
+                                    betTv.setEnabled(true);
+                                    if ("送信中…".contentEquals(betTv.getText())) {
+                                        betTv.setText("賭ける");
+                                    }
+                                }
+                            }
                             info(c, "予想", st.error);
                         } else {
                             renderBetContent(c, density(c), existingDlg, existingRoot, st);
@@ -850,6 +859,7 @@ public final class TvBet {
         update.run();
 
         final String eventId = ev.optString("id");
+        betBtn.setTag("kizu_bet_btn");
         betBtn.setOnClickListener(v -> {
             int s = selected[0];
             if (s < 0) {
@@ -864,9 +874,9 @@ public final class TvBet {
                 expect.setText("ポイントを入れてください");
                 return;
             }
-            if (st.balance <= 0 || p > st.balance) {
+            if (st.balance >= 0 && (st.balance == 0 || p > st.balance)) {
                 expect.setTextColor(SettingsUi.dangerColor());
-                expect.setText(st.balance <= 0
+                expect.setText(st.balance == 0
                         ? "所持ポイントがありません"
                         : "所持ポイント（" + num(st.balance) + " pt）を超えています");
                 return;
@@ -1145,9 +1155,12 @@ public final class TvBet {
         ScheduledFuture<?> future = KizuRuntime.scheduler().schedule(() -> KizuRuntime.ioExecutor().execute(() -> {
             if (WATCH_TASKS.get(eventId) != ref
                     || System.currentTimeMillis() >= until
-                    || KizuSettings.TV_TOKEN.get().trim().isEmpty()
-                    || !app.morphe.extension.Utils.isAppInForeground()) {
+                    || KizuSettings.TV_TOKEN.get().trim().isEmpty()) {
                 stopWatch(eventId);
+                return;
+            }
+            if (!app.morphe.extension.Utils.isAppInForeground()) {
+                scheduleWatchPoll(appContext, channelId, eventId, until, missingCount, ref);
                 return;
             }
             int nextMissing = missingCount;

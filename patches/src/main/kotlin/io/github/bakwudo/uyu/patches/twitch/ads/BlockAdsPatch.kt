@@ -260,7 +260,11 @@ private fun BytecodePatchContext.hookPlayerMute() {
     }
     val firstSite = callSites.first()
     val secondSite = callSites.last()
-    val paramReg = if (AccessFlags.STATIC.isSet(method.accessFlags)) 0 else method.thisRegister + 1
+    val paramReg = if (AccessFlags.STATIC.isSet(method.accessFlags)) {
+        (method.implementation ?: throw PatchException("setMuted has no code.")).registerCount - 1
+    } else {
+        method.thisRegister + 1
+    }
     val branchIdx = insns.indices.lastOrNull { idx ->
         if (idx >= firstSite.first) return@lastOrNull false
         val insn = insns[idx]

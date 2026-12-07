@@ -115,14 +115,19 @@ internal val thirdPartyEmotesPatch = bytecodePatch {
 
         val textViewRegister = registers.registerC
         val p1Register = bindMethod.thisRegister + 1
-        if (p1Register > 15 || textViewRegister > 15) {
-            throw PatchException(
-                "Kizu emotes: chat bind registers out of 4-bit range (p1=v$p1Register, tv=v$textViewRegister).",
+        if (p1Register <= 15 && textViewRegister <= 15) {
+            bindMethod.addInstructions(
+                textCall.index + 1,
+                "invoke-static { p1, v$textViewRegister }, $EXTENSION->bind(Ljava/lang/Object;$TEXT_VIEW)V",
+            )
+        } else {
+            bindMethod.addInstructions(
+                textCall.index + 1,
+                """
+                    invoke-static/range { p1 .. p1 }, $EXTENSION->stageMessage(Ljava/lang/Object;)V
+                    invoke-static/range { v$textViewRegister .. v$textViewRegister }, $EXTENSION->bindStaged($TEXT_VIEW)V
+                """.trimIndent(),
             )
         }
-        bindMethod.addInstructions(
-            textCall.index + 1,
-            "invoke-static { p1, v$textViewRegister }, $EXTENSION->bind(Ljava/lang/Object;$TEXT_VIEW)V",
-        )
     }
 }

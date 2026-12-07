@@ -116,8 +116,19 @@ public final class EmoteSupport {
 
     private static volatile String lastRoomId;
     private static volatile String lastRoomName;
+    private static final ThreadLocal<Object> STAGED_CHAT_MESSAGE = new ThreadLocal<>();
 
     private EmoteSupport() {}
+
+    public static void stageMessage(Object message) {
+        STAGED_CHAT_MESSAGE.set(message);
+    }
+
+    public static void bindStaged(TextView textView) {
+        Object message = STAGED_CHAT_MESSAGE.get();
+        STAGED_CHAT_MESSAGE.remove();
+        bind(message, textView);
+    }
 
     public static void init(android.content.Context context) {}
 

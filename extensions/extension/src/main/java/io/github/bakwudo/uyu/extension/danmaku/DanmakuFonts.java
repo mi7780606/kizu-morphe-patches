@@ -209,8 +209,10 @@ public final class DanmakuFonts {
             Collections.addAll(files, imported);
             files.sort((a, b) -> a.getName().compareToIgnoreCase(b.getName()));
             for (File file : files) {
+                String fname = file.getName();
+                if (!file.isFile() || fname.startsWith(".") || fname.endsWith(".tmp")) continue;
                 choices.add(new Choice(FILE_PREFIX + file.getAbsolutePath() + "#0",
-                        "読み込み済み: " + stripExtension(file.getName())));
+                        "読み込み済み: " + stripExtension(fname)));
             }
         }
 
@@ -319,10 +321,13 @@ public final class DanmakuFonts {
                     out.write(buffer, 0, read);
                 }
             }
-        } catch (IOException ex) {
+        } catch (Throwable ex) {
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
-            throw ex;
+            if (ex instanceof IOException io) throw io;
+            if (ex instanceof RuntimeException re) throw re;
+            if (ex instanceof Error err) throw err;
+            throw new IOException("Failed to import font", ex);
         }
 
         if (new Typeface.Builder(tmp).build() == null) {

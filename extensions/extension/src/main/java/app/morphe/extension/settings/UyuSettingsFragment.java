@@ -482,6 +482,8 @@ public class UyuSettingsFragment extends PreferenceFragment {
                     || setting == Settings.HIDE_OFFLINE_CHANNELS) {
                 app.morphe.extension.appearance.HidePromotionsPatch
                         .onHomeSectionSettingChanged();
+            } else if (setting == Settings.DISABLE_BUGSNAG) {
+                PrivacySupport.beforeCrashReport();
             }
             return true;
         });

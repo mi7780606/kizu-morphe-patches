@@ -13,6 +13,7 @@ import com.android.tools.smali.dexlib2.iface.instruction.FiveRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.RegisterRangeInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.ThreeRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.reference.FieldReference
@@ -649,9 +650,36 @@ private fun BytecodePatchContext.hookPipRemoteActions() {
                 if (locals > 15) {
                     throw PatchException("PiP actions hook: Ldyq;->e p0 register ($locals) exceeds 4-bit limit.")
                 }
-                val scratchReg = (1 until minOf(locals, 16)).firstOrNull { it != builderReg && it != listReg }
-                    ?: (0 until minOf(locals, 16)).firstOrNull { it != builderReg && it != listReg }
-                    ?: throw PatchException("PiP actions hook: no safe scratch register in Ldyq;->e.")
+                val usedAfter = mutableSetOf<Int>()
+                for (i in (setActionsIdx + 1) until updateActions.instructions.size) {
+                    when (val insn = updateActions.instructions[i]) {
+                        is RegisterRangeInstruction ->
+                            (insn.startRegister until insn.startRegister + insn.registerCount).forEach(usedAfter::add)
+                        is FiveRegisterInstruction ->
+                            listOf(insn.registerC, insn.registerD, insn.registerE, insn.registerF, insn.registerG)
+                                .take(insn.registerCount)
+                                .forEach(usedAfter::add)
+                        is ThreeRegisterInstruction -> {
+                            usedAfter.add(insn.registerA)
+                            usedAfter.add(insn.registerB)
+                            usedAfter.add(insn.registerC)
+                        }
+                        is TwoRegisterInstruction -> {
+                            usedAfter.add(insn.registerA)
+                            usedAfter.add(insn.registerB)
+                        }
+                        is OneRegisterInstruction -> usedAfter.add(insn.registerA)
+                    }
+                }
+                val scratchReg = (1 until minOf(locals, 16)).firstOrNull {
+                    it != builderReg && it != listReg && it !in usedAfter
+                } ?: (0 until minOf(locals, 16)).firstOrNull {
+                    it != builderReg && it != listReg && it !in usedAfter
+                } ?: (1 until minOf(locals, 16)).firstOrNull {
+                    it != builderReg && it != listReg
+                } ?: (0 until minOf(locals, 16)).firstOrNull {
+                    it != builderReg && it != listReg
+                } ?: throw PatchException("PiP actions hook: no safe scratch register in Ldyq;->e.")
                 updateActions.addInstructionsAtControlFlowLabel(
                     setActionsIdx,
                     """

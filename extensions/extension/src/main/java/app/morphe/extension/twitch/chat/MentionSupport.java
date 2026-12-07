@@ -228,10 +228,10 @@ public final class MentionSupport {
                     generator = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 75);
                     generator.startTone(ToneGenerator.TONE_PROP_BEEP2, 140);
                     final ToneGenerator toRelease = generator;
-                    generator = null;
                     KizuRuntime.scheduler().schedule(() -> {
                         try { toRelease.release(); } catch (Throwable ignored) {}
                     }, 220L, TimeUnit.MILLISECONDS);
+                    generator = null;
                 } catch (Throwable ignored) {
                     if (generator != null) {
                         try { generator.release(); } catch (Throwable ignored2) {}
