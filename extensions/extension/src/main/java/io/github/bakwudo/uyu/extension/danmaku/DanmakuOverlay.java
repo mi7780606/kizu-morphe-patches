@@ -59,10 +59,16 @@ final class DanmakuOverlay {
     private final Rect rect = new Rect();
     private final Rect buttonRect = new Rect();
     private final ViewTreeObserver.OnPreDrawListener preDrawSync = this::onControlsPreDraw;
+    private final View.OnLayoutChangeListener playerLayoutListener = (v, l, t, r, b, ol, ot, or, ob) -> update();
+    private final View.OnLayoutChangeListener videoLayoutListener = (v, l, t, r, b, ol, ot, or, ob) -> update();
+    private final View.OnLayoutChangeListener controlsLayoutListener = (v, l, t, r, b, ol, ot, or, ob) -> {
+        try { updateButton(isAvailable()); } catch (Exception ex) { Utils.logError("Danmaku: failed to update the button", ex); }
+    };
     private final Runnable audioOnlyListener = this::syncAudioOnlyState;
     private final View[] cachedTopButtons = new View[TOP_BUTTONS.length];
     private View cachedBackButton;
     private ViewTreeObserver controlsObserver;
+    private boolean layoutListenersAttached;
     private volatile boolean active;
     private int lastValidOffset = -1;
     private int lastAnchorLeft = -1;
@@ -169,16 +175,12 @@ final class DanmakuOverlay {
         });
         controls.addView(multiButton, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.RIGHT));
 
-        player.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> update());
-        video.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> update());
-        controls.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-            try { updateButton(isAvailable()); } catch (Exception ex) { Utils.logError("Danmaku: failed to update the button", ex); }
-        });
         danmaku.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View view) {
                 Setting.addChangeListener(settingsListener);
                 app.morphe.extension.player.BackgroundAudioPlayer.addStateListener(audioOnlyListener);
                 app.morphe.extension.player.NativeAudioModeController.addStateListener(audioOnlyListener);
+                attachLayoutListeners();
                 attachControlsObserver();
                 syncAudioOnlyState();
                 update();
@@ -188,6 +190,7 @@ final class DanmakuOverlay {
                 Setting.removeChangeListener(settingsListener);
                 app.morphe.extension.player.BackgroundAudioPlayer.removeStateListener(audioOnlyListener);
                 app.morphe.extension.player.NativeAudioModeController.removeStateListener(audioOnlyListener);
+                detachLayoutListeners();
                 detachControlsObserver();
                 quickSettings.dismiss();
             }
@@ -196,14 +199,31 @@ final class DanmakuOverlay {
             Setting.addChangeListener(settingsListener);
             app.morphe.extension.player.BackgroundAudioPlayer.addStateListener(audioOnlyListener);
             app.morphe.extension.player.NativeAudioModeController.addStateListener(audioOnlyListener);
+            attachLayoutListeners();
             attachControlsObserver();
             syncAudioOnlyState();
             active = isShown();
         }
     }
 
+    private void attachLayoutListeners() {
+        if (layoutListenersAttached) return;
+        layoutListenersAttached = true;
+        player.addOnLayoutChangeListener(playerLayoutListener);
+        video.addOnLayoutChangeListener(videoLayoutListener);
+        controls.addOnLayoutChangeListener(controlsLayoutListener);
+    }
+
+    private void detachLayoutListeners() {
+        if (!layoutListenersAttached) return;
+        layoutListenersAttached = false;
+        player.removeOnLayoutChangeListener(playerLayoutListener);
+        video.removeOnLayoutChangeListener(videoLayoutListener);
+        controls.removeOnLayoutChangeListener(controlsLayoutListener);
+    }
+
     private void attachControlsObserver() {
-        if (!controls.isAttachedToWindow()) return;
+        if (!danmaku.isAttachedToWindow() || !controls.isAttachedToWindow()) return;
         if (controlsObserver != null && controlsObserver.isAlive()) return;
         ViewTreeObserver vto = controls.getViewTreeObserver();
         if (vto != null && vto.isAlive()) {
@@ -214,7 +234,14 @@ final class DanmakuOverlay {
 
     private void detachControlsObserver() {
         if (controlsObserver != null) {
-            if (controlsObserver.isAlive()) controlsObserver.removeOnPreDrawListener(preDrawSync);
+            if (controlsObserver.isAlive()) {
+                controlsObserver.removeOnPreDrawListener(preDrawSync);
+            } else {
+                ViewTreeObserver current = controls.getViewTreeObserver();
+                if (current != null && current.isAlive()) {
+                    current.removeOnPreDrawListener(preDrawSync);
+                }
+            }
             controlsObserver = null;
         }
     }

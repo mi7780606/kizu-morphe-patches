@@ -77,6 +77,7 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
 
     // Fallback Android MediaPlayer.
     private MediaPlayer fallbackPlayer;
+    private boolean fallbackPrepared;
 
     private Uri pendingUri;
     private Uri fallbackUri;
@@ -252,7 +253,9 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
                 ivsPlay.invoke(ivsPlayer);
                 schedulePoll(POLL_FAST_MS);
             } else if (fallbackPlayer != null) {
-                fallbackPlayer.start();
+                if (fallbackPrepared) {
+                    fallbackPlayer.start();
+                }
             } else if (pendingUri != null && surface != null) {
                 startPlayback(pendingUri);
             }
@@ -289,6 +292,7 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
             try { fallbackPlayer.release(); } catch (Throwable ignored) {}
             fallbackPlayer = null;
         }
+        fallbackPrepared = false;
     }
 
     private void startPlayback(Uri uri) {
@@ -378,8 +382,10 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
 
     private void startAndroidMediaPlayer(Uri uri) {
         releaseInternalPlayers();
+        fallbackPrepared = false;
+        MediaPlayer mp = null;
         try {
-            MediaPlayer mp = new MediaPlayer();
+            mp = new MediaPlayer();
             mp.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
@@ -387,7 +393,11 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
             mp.setSurface(surface);
             mp.setDataSource(context, uri);
             mp.setOnPreparedListener(player -> {
-                if (released) return;
+                if (released || fallbackPlayer != player) {
+                    try { player.release(); } catch (Throwable ignored) {}
+                    return;
+                }
+                fallbackPrepared = true;
                 hasStartedPlaying = true;
                 applyVolume();
                 if (!pausedByLifecycle) player.start();
@@ -407,6 +417,9 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
             mp.prepareAsync();
             fallbackPlayer = mp;
         } catch (Throwable t) {
+            if (mp != null) {
+                try { mp.release(); } catch (Throwable ignored) {}
+            }
             Log.e(TAG, "Fallback MediaPlayer failed", t);
             notifyState(false, "再生エラー");
         }
@@ -610,6 +623,13 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
                 if (!pausedByLifecycle && ivsPlay != null) {
                     ivsPlay.invoke(ivsPlayer);
                     schedulePoll(POLL_FAST_MS);
+                }
+            } catch (Throwable ignored) {}
+        } else if (fallbackPlayer != null) {
+            try {
+                fallbackPlayer.setSurface(surface);
+                if (!pausedByLifecycle && fallbackPrepared) {
+                    fallbackPlayer.start();
                 }
             } catch (Throwable ignored) {}
         } else if (pendingUri != null) {

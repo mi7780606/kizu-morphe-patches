@@ -146,6 +146,13 @@ public final class WatchTimeTracker {
         lastMark = now;
     }
 
+    private static boolean hasSendablePendingLocked() {
+        for (Long ms : pendingMs.values()) {
+            if (ms != null && ms >= 1000L) return true;
+        }
+        return false;
+    }
+
     private static synchronized void syncSchedule() {
         boolean needed;
         synchronized (LOCK) {
@@ -153,7 +160,7 @@ public final class WatchTimeTracker {
                 pendingMs.clear();
                 needed = false;
             } else {
-                needed = isConfigured() && (playing || !pendingMs.isEmpty());
+                needed = isConfigured() && (playing || hasSendablePendingLocked());
             }
         }
         if (!needed) {

@@ -78,6 +78,7 @@ final class MultiStreamDialog {
 
     private final MultiStreamIrcClient ircClient;
     private final Runnable hideHudRunnable = this::hideHud;
+    private final List<Dialog> childDialogs = new ArrayList<>();
 
     private int focusedIndex = -1;
     private String lockedAudioLogin;
@@ -265,8 +266,17 @@ final class MultiStreamDialog {
     }
 
     void show(boolean promptAddIfUnderTwo) {
-        if (dismissed) return;
-        dialog.show();
+        Activity act = activityRef.get();
+        if (dismissed || !isActivityAlive(act)) {
+            cleanup();
+            return;
+        }
+        try {
+            dialog.show();
+        } catch (WindowManager.BadTokenException ex) {
+            cleanup();
+            return;
+        }
         rootFrame.requestApplyInsets();
         showHud();
         if (promptAddIfUnderTwo && slots.size() < 2) {
@@ -311,7 +321,11 @@ final class MultiStreamDialog {
     private void cleanup() {
         if (dismissed) return;
         dismissed = true;
-        main.removeCallbacks(hideHudRunnable);
+        main.removeCallbacksAndMessages(null);
+        for (Dialog child : new ArrayList<>(childDialogs)) {
+            try { if (child != null && child.isShowing()) child.dismiss(); } catch (Throwable ignored) {}
+        }
+        childDialogs.clear();
         for (StreamSlot slot : slots) {
             slot.releaseProxySession();
             slot.player.release();
@@ -322,9 +336,24 @@ final class MultiStreamDialog {
         MultiStreamManager.onMultiViewClosed(this);
     }
 
+    private static boolean isActivityAlive(Activity act) {
+        return act != null && !act.isFinishing() && !act.isDestroyed();
+    }
+
+    private void showTrackedChildDialog(Activity act, Dialog child) {
+        if (child == null || dismissed || !isActivityAlive(act)) return;
+        childDialogs.add(child);
+        child.setOnDismissListener(d -> childDialogs.remove(child));
+        try {
+            child.show();
+        } catch (WindowManager.BadTokenException ignored) {
+            childDialogs.remove(child);
+        }
+    }
+
     private void openAudioSettingsSheet() {
         Activity act = activityRef.get();
-        if (act == null || dismissed) return;
+        if (!isActivityAlive(act) || dismissed) return;
 
         Dialog sheet = TwitchUi.createBottomSheet(act);
         int pad = TwitchUi.dp(act, 16f);
@@ -426,7 +455,7 @@ final class MultiStreamDialog {
 
         TwitchUi.prepareBottomSheet(sheet, act, root);
         sheet.setContentView(root);
-        sheet.show();
+        showTrackedChildDialog(act, sheet);
     }
 
     private static View buildModeRow(Context c, String titleText, String descText,
@@ -488,14 +517,17 @@ final class MultiStreamDialog {
     private void openAddChannelPicker() {
         if (dismissed || slots.size() >= MAX_SLOTS) return;
         Activity act = activityRef.get();
-        if (act == null) return;
+        if (!isActivityAlive(act)) return;
         Set<String> active = new HashSet<>();
         for (StreamSlot s : slots) active.add(s.login);
-        ChannelPickerSheet.show(act, "マルチ視聴に配信を追加 (" + slots.size() + "/" + MAX_SLOTS + ")",
+        Dialog picker = ChannelPickerSheet.show(act, "マルチ視聴に配信を追加 (" + slots.size() + "/" + MAX_SLOTS + ")",
                 active, (login, displayName) -> {
                     addSlotInternal(login, displayName, true);
                     showHud();
                 });
+        if (picker != null) {
+            childDialogs.add(picker);
+        }
     }
 
     private void addSlotInternal(String rawLogin, String rawDisplay, boolean autoFocusIfFirst) {
@@ -1037,6 +1069,7 @@ final class MultiStreamDialog {
         final Runnable clearAdCoverRunnable = this::clearAdCoverNow;
 
         String proxySessionId;
+        int loadGeneration;
         boolean adSwappedToBackup;
         boolean pinnedUnmuted;
         boolean explicitlyMuted;
@@ -1184,6 +1217,7 @@ final class MultiStreamDialog {
         void loadStream(int targetAutoHeight) {
             Activity act = activityRef.get();
             if (act == null || dismissed) return;
+            final int gen = ++loadGeneration;
             releaseProxySession();
             loadingBar.setVisibility(View.VISIBLE);
             errorLabel.setVisibility(View.GONE);
@@ -1191,7 +1225,7 @@ final class MultiStreamDialog {
             KizuRuntime.ioExecutor().execute(() -> {
                 MultiStreamApi.StreamLoadResult res = MultiStreamApi.fetchStreamUri(appCtx, login);
                 main.post(() -> {
-                    if (dismissed || !slots.contains(this)) {
+                    if (dismissed || gen != loadGeneration || !slots.contains(this)) {
                         MultiStreamHlsProxy.getInstance().unregisterSession(res.proxySessionId);
                         return;
                     }
@@ -1208,12 +1242,15 @@ final class MultiStreamDialog {
                                 new MultiStreamHlsProxy.AdStateListener() {
                                     @Override
                                     public void onAdStateChanged(MultiStreamHlsProxy.AdState state, float remainingSeconds) {
-                                        StreamSlot.this.onAdStateChanged(state, remainingSeconds);
+                                        if (gen == loadGeneration) {
+                                            StreamSlot.this.onAdStateChanged(state, remainingSeconds);
+                                        }
                                     }
 
                                     @Override
                                     public void onSwapStreamUri(android.net.Uri nextPlayUri) {
-                                        if (!dismissed && slots.contains(StreamSlot.this) && nextPlayUri != null) {
+                                        if (!dismissed && gen == loadGeneration
+                                                && slots.contains(StreamSlot.this) && nextPlayUri != null) {
                                             int cap = targetAutoHeightForSlot(slots.indexOf(StreamSlot.this));
                                             player.load(nextPlayUri, res.directUsherUri, cap);
                                         }
@@ -1327,14 +1364,15 @@ final class MultiStreamDialog {
 
         private void showQualityDialog() {
             Activity act = activityRef.get();
-            if (act == null || dismissed) return;
+            if (!isActivityAlive(act) || dismissed) return;
             List<String> labels = player.getQualityLabels();
             if (labels.isEmpty()) return;
-            SettingsUi.dialog(act)
+            Dialog qDlg = SettingsUi.dialog(act)
                     .setTitle(displayName + " の画質")
                     .setItems(labels.toArray(new String[0]), (d, which) -> player.selectQuality(which))
                     .setNegativeButton(android.R.string.cancel, null)
-                    .show();
+                    .create();
+            showTrackedChildDialog(act, qDlg);
         }
 
         private TextView slotMiniBtn(Context c, String label, View.OnClickListener onClick) {

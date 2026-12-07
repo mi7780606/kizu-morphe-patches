@@ -1,6 +1,8 @@
 package app.morphe.extension.videostats;
 
 import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewTreeObserver;
@@ -22,6 +24,7 @@ import app.morphe.extension.settings.Settings;
 public final class NativeVideoStatsViews {
     private static final String TAG = "KizuVideoStats";
     private static final String NATIVE_STATS_BUTTON = "video_debug_info_button";
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Map<View, Binding> BINDINGS = new WeakHashMap<>();
     private static boolean prefListenerRegistered;
     private static final SharedPreferences.OnSharedPreferenceChangeListener PREF_LISTENER =
@@ -54,8 +57,16 @@ public final class NativeVideoStatsViews {
         Setting.addChangeListener(PREF_LISTENER);
     }
 
-    public static synchronized void refreshPreferences() {
-        for (Binding binding : new ArrayList<>(BINDINGS.values())) {
+    public static void refreshPreferences() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            MAIN.post(NativeVideoStatsViews::refreshPreferences);
+            return;
+        }
+        ArrayList<Binding> snapshot;
+        synchronized (NativeVideoStatsViews.class) {
+            snapshot = new ArrayList<>(BINDINGS.values());
+        }
+        for (Binding binding : snapshot) {
             if (binding != null) binding.refresh();
         }
     }
@@ -65,6 +76,7 @@ public final class NativeVideoStatsViews {
         private final WeakReference<View> root;
         private final WeakReference<View> button;
         private final WeakReference<View> volume;
+        private WeakReference<View> parentRef = new WeakReference<>(null);
         private int lastVisibility = -1;
         private float lastAlpha = -1f;
         private boolean lastEnabled;
@@ -102,10 +114,12 @@ public final class NativeVideoStatsViews {
         @Override public boolean onPreDraw() {
             View original = volume.get();
             if (original == null) return true;
-            int expectedVis = VideoStatsRuntime.enabled() ? original.getVisibility() : View.GONE;
+            boolean featureEnabled = VideoStatsRuntime.enabled();
+            int expectedVis = featureEnabled ? original.getVisibility() : View.GONE;
+            boolean expectedEnabled = featureEnabled && expectedVis == View.VISIBLE && original.isEnabled();
             if (expectedVis != lastVisibility
                     || original.getAlpha() != lastAlpha
-                    || original.isEnabled() != lastEnabled) {
+                    || expectedEnabled != lastEnabled) {
                 refresh();
             }
             return true;
@@ -156,6 +170,7 @@ public final class NativeVideoStatsViews {
                     original.addOnLayoutChangeListener(this);
                     if (original.getParent() instanceof View parent) {
                         parent.addOnLayoutChangeListener(this);
+                        parentRef = new WeakReference<>(parent);
                     }
                     ViewTreeObserver vto = original.getViewTreeObserver();
                     if (vto != null && vto.isAlive()) {
@@ -171,14 +186,26 @@ public final class NativeVideoStatsViews {
             if (listenersAttached) {
                 listenersAttached = false;
                 View original = volume.get();
+                View rememberedParent = parentRef.get();
+                parentRef = new WeakReference<>(null);
+                if (rememberedParent != null) {
+                    rememberedParent.removeOnLayoutChangeListener(this);
+                }
                 if (original != null) {
                     original.removeOnLayoutChangeListener(this);
-                    if (original.getParent() instanceof View parent) {
+                    if (original.getParent() instanceof View parent && parent != rememberedParent) {
                         parent.removeOnLayoutChangeListener(this);
                     }
                 }
                 if (observer != null) {
-                    if (observer.isAlive()) observer.removeOnPreDrawListener(this);
+                    if (observer.isAlive()) {
+                        observer.removeOnPreDrawListener(this);
+                    } else if (original != null) {
+                        ViewTreeObserver current = original.getViewTreeObserver();
+                        if (current != null && current.isAlive()) {
+                            current.removeOnPreDrawListener(this);
+                        }
+                    }
                     observer = null;
                 }
             }

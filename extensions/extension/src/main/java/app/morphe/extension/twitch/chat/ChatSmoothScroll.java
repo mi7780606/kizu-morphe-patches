@@ -69,11 +69,23 @@ public final class ChatSmoothScroll {
 
         @Override public void onViewAttachedToWindow(View v) {
             if (vto != null && vto.isAlive()) return;
-            vto = v.getViewTreeObserver();
-            vto.addOnPreDrawListener(this);
+            ViewTreeObserver current = v.getViewTreeObserver();
+            if (current != null && current.isAlive()) {
+                current.addOnPreDrawListener(this);
+                vto = current;
+            }
         }
         @Override public void onViewDetachedFromWindow(View v) {
-            if (vto != null && vto.isAlive()) vto.removeOnPreDrawListener(this);
+            if (vto != null) {
+                if (vto.isAlive()) {
+                    vto.removeOnPreDrawListener(this);
+                } else if (v != null) {
+                    ViewTreeObserver current = v.getViewTreeObserver();
+                    if (current != null && current.isAlive()) {
+                        current.removeOnPreDrawListener(this);
+                    }
+                }
+            }
             vto = null; reset();
         }
         @Override public boolean onPreDraw() {

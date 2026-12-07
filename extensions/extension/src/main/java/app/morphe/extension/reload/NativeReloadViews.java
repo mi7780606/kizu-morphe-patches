@@ -1,6 +1,8 @@
 package app.morphe.extension.reload;
 
 import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
@@ -19,6 +21,7 @@ public final class NativeReloadViews {
     private static final String TAG = "twitchpatches_reload_button";
     private static final String STATS_TAG = "twitchpatches_video_stats_button";
     private static final String LOG_TAG = "KizuReload";
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final WeakHashMap<View, Binding> bindings = new WeakHashMap<>();
     private static boolean prefListenerRegistered;
     private static final SharedPreferences.OnSharedPreferenceChangeListener PREF_LISTENER =
@@ -70,9 +73,15 @@ public final class NativeReloadViews {
         Setting.addChangeListener(PREF_LISTENER);
     }
 
-    public static synchronized void refreshPreferences() {
-        for (Binding binding : bindings.values()) {
-            if (binding != null) binding.refresh();
+    public static void refreshPreferences() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            MAIN.post(NativeReloadViews::refreshPreferences);
+            return;
+        }
+        synchronized (NativeReloadViews.class) {
+            for (Binding binding : bindings.values()) {
+                if (binding != null) binding.refresh();
+            }
         }
     }
 
@@ -80,6 +89,7 @@ public final class NativeReloadViews {
             View.OnAttachStateChangeListener, View.OnLayoutChangeListener, ViewTreeObserver.OnPreDrawListener {
         private final WeakReference<View> button;
         private final WeakReference<View> volume;
+        private WeakReference<View> parentRef = new WeakReference<>(null);
         private final NativeReloadHost host;
         private final NativeReloadAction action;
         private int lastVisibility = -1;
@@ -120,9 +130,10 @@ public final class NativeReloadViews {
             View original = volume.get();
             if (original == null) return true;
             int expectedVis = ReloadRuntime.enabled() ? original.getVisibility() : View.GONE;
+            boolean expectedEnabled = expectedVis == View.VISIBLE && original.isEnabled() && action.available();
             if (expectedVis != lastVisibility
                     || original.getAlpha() != lastAlpha
-                    || original.isEnabled() != lastEnabled) {
+                    || expectedEnabled != lastEnabled) {
                 refresh();
             }
             return true;
@@ -148,6 +159,7 @@ public final class NativeReloadViews {
                     original.addOnLayoutChangeListener(this);
                     if (original.getParent() instanceof View parent) {
                         parent.addOnLayoutChangeListener(this);
+                        parentRef = new WeakReference<>(parent);
                     }
                     ViewTreeObserver vto = original.getViewTreeObserver();
                     if (vto != null && vto.isAlive()) {
@@ -163,14 +175,26 @@ public final class NativeReloadViews {
             if (listenersAttached) {
                 listenersAttached = false;
                 View original = volume.get();
+                View rememberedParent = parentRef.get();
+                parentRef = new WeakReference<>(null);
+                if (rememberedParent != null) {
+                    rememberedParent.removeOnLayoutChangeListener(this);
+                }
                 if (original != null) {
                     original.removeOnLayoutChangeListener(this);
-                    if (original.getParent() instanceof View parent) {
+                    if (original.getParent() instanceof View parent && parent != rememberedParent) {
                         parent.removeOnLayoutChangeListener(this);
                     }
                 }
                 if (observer != null) {
-                    if (observer.isAlive()) observer.removeOnPreDrawListener(this);
+                    if (observer.isAlive()) {
+                        observer.removeOnPreDrawListener(this);
+                    } else if (original != null) {
+                        ViewTreeObserver current = original.getViewTreeObserver();
+                        if (current != null && current.isAlive()) {
+                            current.removeOnPreDrawListener(this);
+                        }
+                    }
                     observer = null;
                 }
             }

@@ -219,48 +219,101 @@ public final class MultiStreamApi {
 
     private static Uri extractAudioOnlyVariantUri(Uri masterUri) {
         if (masterUri == null) return null;
-        HttpURLConnection conn = null;
-        try {
-            conn = (HttpURLConnection) new URL(masterUri.toString()).openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(READ_TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
-            if (conn.getResponseCode() != 200) return null;
+        String currentUrl = masterUri.toString();
+        for (int redirect = 0; redirect <= 3; redirect++) {
+            if (!isAllowedHlsUrl(currentUrl)) return null;
+            HttpURLConnection conn = null;
+            try {
+                conn = (HttpURLConnection) new URL(currentUrl).openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+                conn.setReadTimeout(READ_TIMEOUT_MS);
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.trim().isEmpty()) return null;
+                    currentUrl = java.net.URI.create(currentUrl).resolve(loc.trim()).toString();
+                    continue;
+                }
+                if (code != 200) return null;
 
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            try (InputStream in = conn.getInputStream()) {
-                byte[] buf = new byte[4096];
-                int n;
-                int total = 0;
-                while ((n = in.read(buf)) > 0 && total < 256 * 1024) {
-                    out.write(buf, 0, n);
-                    total += n;
-                }
-            }
-            String m3u8 = out.toString(StandardCharsets.UTF_8.name());
-            String[] lines = m3u8.split("\r?\n");
-            boolean nextIsAudioOnly = false;
-            for (String rawLine : lines) {
-                String line = rawLine.trim();
-                if (line.isEmpty()) continue;
-                if (line.startsWith("#EXT-X-STREAM-INF:")) {
-                    String lower = line.toLowerCase(Locale.ROOT);
-                    nextIsAudioOnly = lower.contains("video=\"audio_only\"")
-                            || lower.contains("audio_only");
-                } else if (!line.startsWith("#")) {
-                    if (nextIsAudioOnly && (line.startsWith("https://") || line.startsWith("http://"))) {
-                        return Uri.parse(line);
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                try (InputStream in = conn.getInputStream()) {
+                    byte[] buf = new byte[4096];
+                    int n;
+                    int total = 0;
+                    while ((n = in.read(buf)) > 0 && total < 256 * 1024) {
+                        out.write(buf, 0, n);
+                        total += n;
                     }
-                    nextIsAudioOnly = false;
                 }
+                String m3u8 = out.toString(StandardCharsets.UTF_8.name());
+                String[] lines = m3u8.split("\r?\n");
+                boolean nextIsAudioOnly = false;
+                for (String rawLine : lines) {
+                    String line = rawLine.trim();
+                    if (line.isEmpty()) continue;
+                    if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                        String lower = line.toLowerCase(Locale.ROOT);
+                        nextIsAudioOnly = lower.contains("video=\"audio_only\"")
+                                || lower.contains("audio_only");
+                    } else if (!line.startsWith("#")) {
+                        if (nextIsAudioOnly) {
+                            String candidate = java.net.URI.create(currentUrl).resolve(line).toString();
+                            if (isAllowedHlsUrl(candidate)) {
+                                return Uri.parse(candidate);
+                            }
+                        }
+                        nextIsAudioOnly = false;
+                    }
+                }
+                return null;
+            } catch (Throwable ignored) {
+                return null;
+            } finally {
+                if (conn != null) conn.disconnect();
             }
-        } catch (Throwable ignored) {
-        } finally {
-            if (conn != null) conn.disconnect();
         }
         return null;
+    }
+
+    static boolean isAllowedHlsUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) return false;
+        try {
+            Uri uri = Uri.parse(rawUrl);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) return false;
+            String lowerHost = host.toLowerCase(Locale.ROOT);
+            boolean isHttps = "https".equalsIgnoreCase(scheme);
+            boolean isLoopbackHttp = "http".equalsIgnoreCase(scheme)
+                    && ("127.0.0.1".equals(lowerHost) || "localhost".equals(lowerHost) || "::1".equals(lowerHost));
+            if (!isHttps && !isLoopbackHttp) return false;
+
+            if ("ttvnw.net".equals(lowerHost) || lowerHost.endsWith(".ttvnw.net")
+                    || "twitch.tv".equals(lowerHost) || lowerHost.endsWith(".twitch.tv")
+                    || lowerHost.endsWith(".cloudfront.net")
+                    || lowerHost.endsWith(".akamaized.net")
+                    || lowerHost.endsWith(".jtvnw.net")
+                    || lowerHost.endsWith(".fastly.net")) {
+                return true;
+            }
+            String proxy = Settings.ADS_PROXY_URL.get();
+            if (proxy != null) {
+                String trimmed = proxy.trim();
+                if (!trimmed.isEmpty() && !"off".equalsIgnoreCase(trimmed)) {
+                    String candidate = trimmed.replace("{channel}", "test");
+                    Uri proxyUri = Uri.parse(candidate);
+                    String proxyHost = proxyUri.getHost();
+                    if (proxyHost != null && lowerHost.equals(proxyHost.toLowerCase(Locale.ROOT))) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     /**

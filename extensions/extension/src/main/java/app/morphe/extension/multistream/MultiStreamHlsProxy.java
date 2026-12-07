@@ -24,6 +24,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -125,7 +126,7 @@ final class MultiStreamHlsProxy {
         String login = rawLogin.trim().toLowerCase(Locale.ROOT);
         if (login.isEmpty()) return null;
 
-        CleanBackupCandidate found = findCleanBackup(login, null, null);
+        CleanBackupCandidate found = findCleanBackup(null, login, null, null);
         if (found == null) return null;
 
         String sid = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
@@ -168,10 +169,19 @@ final class MultiStreamHlsProxy {
     private void startPolling(MonitorSession session, long initialDelayMs) {
         session.pollFuture = KizuRuntime.scheduler().scheduleWithFixedDelay(() -> {
             if (session.closed || !sessions.containsKey(session.id)) return;
+            if (!session.pollInFlight.compareAndSet(false, true)) return;
             try {
-                pollSession(session);
+                KizuRuntime.ioExecutor().execute(() -> {
+                    try {
+                        pollSession(session);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "Monitor poll error for " + session.login + ": " + t.getMessage());
+                    } finally {
+                        session.pollInFlight.set(false);
+                    }
+                });
             } catch (Throwable t) {
-                Log.w(TAG, "Monitor poll error for " + session.login + ": " + t.getMessage());
+                session.pollInFlight.set(false);
             }
         }, initialDelayMs, POLL_INTERVAL_MS, TimeUnit.MILLISECONDS);
     }
@@ -209,7 +219,7 @@ final class MultiStreamHlsProxy {
         }
 
         CleanBackupCandidate next = findCleanBackup(
-                session.login, session.activeBackupType, session.candidateFailedAtMs);
+                session, session.login, session.activeBackupType, session.candidateFailedAtMs);
         if (next != null) {
             session.activeBackupType = next.playerType;
             session.activeBackupMasterUri = next.masterUri;
@@ -277,7 +287,7 @@ final class MultiStreamHlsProxy {
         }
 
         CleanBackupCandidate backup = findCleanBackup(
-                session.login, session.primaryPlayerType, session.candidateFailedAtMs);
+                session, session.login, session.primaryPlayerType, session.candidateFailedAtMs);
         if (backup != null) {
             session.servingBackup = true;
             session.activeBackupType = backup.playerType;
@@ -292,9 +302,10 @@ final class MultiStreamHlsProxy {
     }
 
     private static CleanBackupCandidate findCleanBackup(
-            String login, String skipType, Map<String, Long> cooldowns) {
+            MonitorSession session, String login, String skipType, Map<String, Long> cooldowns) {
         long now = SystemClock.uptimeMillis();
         for (String candidate : BACKUP_PLAYER_TYPES) {
+            if (session != null && session.closed) return null;
             if (candidate.equals(skipType)) continue;
             if (cooldowns != null) {
                 Long failedAt = cooldowns.get(candidate);
@@ -303,16 +314,19 @@ final class MultiStreamHlsProxy {
                 }
             }
             Uri masterUri = MultiStreamApi.fetchBackupUsherUri(login, candidate);
+            if (session != null && session.closed) return null;
             if (masterUri == null) {
                 if (cooldowns != null) cooldowns.put(candidate, now);
                 continue;
             }
             String probeUrl = resolveProbeVariantUrl(masterUri.toString());
+            if (session != null && session.closed) return null;
             if (probeUrl == null) {
                 if (cooldowns != null) cooldowns.put(candidate, now);
                 continue;
             }
             HttpResult mediaRes = httpGetText(probeUrl);
+            if (session != null && session.closed) return null;
             if (mediaRes.body == null || detectStitchedAd(mediaRes.body).hasAd) {
                 if (cooldowns != null) cooldowns.put(candidate, now);
                 continue;
@@ -520,35 +534,50 @@ final class MultiStreamHlsProxy {
     }
 
     private static HttpResult httpGetText(String urlStr) {
-        HttpURLConnection con = null;
-        try {
-            con = (HttpURLConnection) new URL(urlStr).openConnection();
-            con.setRequestMethod("GET");
-            con.setConnectTimeout(UPSTREAM_CONNECT_TIMEOUT_MS);
-            con.setReadTimeout(UPSTREAM_READ_TIMEOUT_MS);
-            con.setInstanceFollowRedirects(true);
-            con.setRequestProperty("Accept", "application/x-mpegURL, application/vnd.apple.mpegurl, */*");
-            int code = con.getResponseCode();
-            if (code < 200 || code >= 300) {
-                return new HttpResult(code, null);
+        String currentUrl = urlStr;
+        for (int redirect = 0; redirect <= 3; redirect++) {
+            if (!MultiStreamApi.isAllowedHlsUrl(currentUrl)) {
+                return new HttpResult(0, null);
             }
-            try (InputStream in = con.getInputStream()) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int total = 0;
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    total += n;
-                    if (total > MAX_PLAYLIST_BYTES) return new HttpResult(code, null);
-                    out.write(buf, 0, n);
+            HttpURLConnection con = null;
+            try {
+                con = (HttpURLConnection) new URL(currentUrl).openConnection();
+                con.setRequestMethod("GET");
+                con.setConnectTimeout(UPSTREAM_CONNECT_TIMEOUT_MS);
+                con.setReadTimeout(UPSTREAM_READ_TIMEOUT_MS);
+                con.setInstanceFollowRedirects(false);
+                con.setRequestProperty("Accept", "application/x-mpegURL, application/vnd.apple.mpegurl, */*");
+                int code = con.getResponseCode();
+                if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                    String loc = con.getHeaderField("Location");
+                    if (loc == null || loc.trim().isEmpty()) {
+                        return new HttpResult(code, null);
+                    }
+                    currentUrl = resolveUrl(currentUrl, loc.trim());
+                    continue;
                 }
-                return new HttpResult(code, out.toString(StandardCharsets.UTF_8.name()));
+                if (code < 200 || code >= 300) {
+                    return new HttpResult(code, null);
+                }
+                try (InputStream in = con.getInputStream()) {
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int total = 0;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > MAX_PLAYLIST_BYTES) return new HttpResult(code, null);
+                        out.write(buf, 0, n);
+                    }
+                    return new HttpResult(code, out.toString(StandardCharsets.UTF_8.name()));
+                }
+            } catch (Throwable ignored) {
+                return new HttpResult(0, null);
+            } finally {
+                if (con != null) con.disconnect();
             }
-        } catch (Throwable ignored) {
-            return new HttpResult(0, null);
-        } finally {
-            if (con != null) con.disconnect();
         }
+        return new HttpResult(0, null);
     }
 
     private static String resolveUrl(String baseUrl, String target) {
@@ -624,6 +653,7 @@ final class MultiStreamHlsProxy {
         final String primaryPlayerType;
         final boolean backupOnlyMode;
         final Object lock = new Object();
+        final AtomicBoolean pollInFlight = new AtomicBoolean(false);
         final ConcurrentHashMap<String, Long> candidateFailedAtMs = new ConcurrentHashMap<>();
 
         volatile Uri primaryMasterUri;

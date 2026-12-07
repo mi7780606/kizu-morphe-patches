@@ -229,6 +229,7 @@ public final class AdBypassOverlayPlayer {
         private final Runnable retryRunnable = this::loadBackupStream;
 
         private String proxySessionId;
+        private int loadGeneration;
         private boolean streamRevealed;
         private boolean adCovered;
         private boolean userMuted;
@@ -387,12 +388,13 @@ public final class AdBypassOverlayPlayer {
             if (container == null) return;
             Context appCtx = container.getContext().getApplicationContext();
 
+            final int gen = ++loadGeneration;
             releaseProxySession();
             KizuRuntime.ioExecutor().execute(() -> {
                 MultiStreamHlsProxy.SessionHandle handle =
                         MultiStreamHlsProxy.getInstance().registerBackupFirstSession(appCtx, channelLogin);
                 MAIN.post(() -> {
-                    if (released || active != this) {
+                    if (released || gen != loadGeneration || active != this) {
                         if (handle != null) {
                             MultiStreamHlsProxy.getInstance().unregisterSession(handle.sessionId);
                         }
@@ -409,12 +411,14 @@ public final class AdBypassOverlayPlayer {
                             new MultiStreamHlsProxy.AdStateListener() {
                                 @Override
                                 public void onAdStateChanged(MultiStreamHlsProxy.AdState state, float remainingSeconds) {
-                                    onProxyAdState(state, remainingSeconds);
+                                    if (gen == loadGeneration) {
+                                        onProxyAdState(state, remainingSeconds);
+                                    }
                                 }
 
                                 @Override
                                 public void onSwapStreamUri(android.net.Uri nextPlayUri) {
-                                    if (!released && nextPlayUri != null) {
+                                    if (!released && gen == loadGeneration && nextPlayUri != null) {
                                         player.load(nextPlayUri, null, 0);
                                     }
                                 }

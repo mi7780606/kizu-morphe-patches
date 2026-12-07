@@ -79,7 +79,7 @@ public final class MultiStreamManager {
     /** Opens the hybrid mode launcher sheet from the player top-right multi-view button. */
     public static void openLauncherSheet(Context context) {
         Activity activity = resolveActivity(context);
-        if (activity == null) return;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
         try {
             Dialog dlg = TwitchUi.createBottomSheet(activity);
             int pad = TwitchUi.dp(activity, 16f);
@@ -203,7 +203,7 @@ public final class MultiStreamManager {
                 BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_MULTI_VIEW, true);
                 BackgroundAudioPlayer.syncSystemPipForMultiView(activity, false);
             }
-            if (activePip != null && activePip.isShowing()) {
+            if (activePip != null && activePip.isShowing() && activePip.belongsTo(activity)) {
                 activePip.switchChannel(login, displayName);
             } else {
                 closePip();
@@ -262,6 +262,8 @@ public final class MultiStreamManager {
     }
 
     private static void openMultiView(Activity activity, List<String> initialLogins) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        MultiStreamDialog createdDlg = null;
         try {
             AdBypassOverlayPlayer.stopAll();
             // Acquire SUPPRESS_MULTI_VIEW first so stopping Audio-Only (if active) never flashes native playback.
@@ -282,11 +284,17 @@ public final class MultiStreamManager {
                 old.dismiss();
             }
 
-            MultiStreamDialog dlg = new MultiStreamDialog(activity, initialLogins);
-            activeDialog = dlg;
-            dlg.show(true);
+            createdDlg = new MultiStreamDialog(activity, initialLogins);
+            activeDialog = createdDlg;
+            createdDlg.show(true);
         } catch (Throwable t) {
             Log.e(TAG, "openMultiView failed", t);
+            if (createdDlg != null) {
+                if (activeDialog == createdDlg) {
+                    activeDialog = null;
+                }
+                try { createdDlg.dismiss(); } catch (Throwable ignored) {}
+            }
             BlockAdsPatch.releaseNativeSuppression(BlockAdsPatch.SUPPRESS_MULTI_VIEW, true);
             BackgroundAudioPlayer.syncSystemPipForMultiView(activity, false);
         }

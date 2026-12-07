@@ -1,6 +1,7 @@
 package app.morphe.extension.multistream;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -15,6 +16,7 @@ import android.view.ScaleGestureDetector;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -66,6 +68,9 @@ final class MultiStreamPipOverlay {
     private String channelLogin;
     private String displayName;
     private String proxySessionId;
+    private int loadGeneration;
+    private Dialog activePickerDialog;
+    private Dialog activeQualityDialog;
     private boolean adSwappedToBackup;
     private int sizeIndex = 1; // Medium (56%) default
     private float currentWidthRatio = WIDTH_RATIOS[1];
@@ -191,8 +196,11 @@ final class MultiStreamPipOverlay {
 
         TextView switchBtn = miniChip(activity, "切替", v -> {
             Activity act = activityRef.get();
-            if (act == null) return;
-            ChannelPickerSheet.show(act, "サブ小窓の配信を変更",
+            if (act == null || act.isFinishing() || act.isDestroyed() || dismissed) return;
+            if (activePickerDialog != null && activePickerDialog.isShowing()) {
+                try { activePickerDialog.dismiss(); } catch (Throwable ignored) {}
+            }
+            activePickerDialog = ChannelPickerSheet.show(act, "サブ小窓の配信を変更",
                     Collections.singleton(channelLogin),
                     (newLogin, newDisplay) -> switchChannel(newLogin, newDisplay));
         });
@@ -329,8 +337,15 @@ final class MultiStreamPipOverlay {
     void dismiss() {
         if (dismissed) return;
         dismissed = true;
-        main.removeCallbacks(hideHudRunnable);
-        main.removeCallbacks(pipSyncRunnable);
+        main.removeCallbacksAndMessages(null);
+        if (activePickerDialog != null) {
+            try { if (activePickerDialog.isShowing()) activePickerDialog.dismiss(); } catch (Throwable ignored) {}
+            activePickerDialog = null;
+        }
+        if (activeQualityDialog != null) {
+            try { if (activeQualityDialog.isShowing()) activeQualityDialog.dismiss(); } catch (Throwable ignored) {}
+            activeQualityDialog = null;
+        }
         releaseProxySession();
         try { decor.removeOnLayoutChangeListener(decorLayoutListener); } catch (Throwable ignored) {}
         player.release();
@@ -405,6 +420,7 @@ final class MultiStreamPipOverlay {
         if (dismissed) return;
         Activity act = activityRef.get();
         if (act == null) return;
+        final int gen = ++loadGeneration;
         releaseProxySession();
         loadingBar.setVisibility(View.VISIBLE);
         errorLabel.setVisibility(View.GONE);
@@ -413,7 +429,7 @@ final class MultiStreamPipOverlay {
         KizuRuntime.ioExecutor().execute(() -> {
             MultiStreamApi.StreamLoadResult res = MultiStreamApi.fetchStreamUri(appCtx, targetLogin);
             main.post(() -> {
-                if (dismissed || !targetLogin.equals(channelLogin)) {
+                if (dismissed || gen != loadGeneration || !targetLogin.equals(channelLogin)) {
                     MultiStreamHlsProxy.getInstance().unregisterSession(res.proxySessionId);
                     return;
                 }
@@ -430,12 +446,14 @@ final class MultiStreamPipOverlay {
                             new MultiStreamHlsProxy.AdStateListener() {
                                 @Override
                                 public void onAdStateChanged(MultiStreamHlsProxy.AdState state, float remainingSeconds) {
-                                    MultiStreamPipOverlay.this.onAdStateChanged(state, remainingSeconds);
+                                    if (gen == loadGeneration) {
+                                        MultiStreamPipOverlay.this.onAdStateChanged(state, remainingSeconds);
+                                    }
                                 }
 
                                 @Override
                                 public void onSwapStreamUri(android.net.Uri nextPlayUri) {
-                                    if (!dismissed && nextPlayUri != null) {
+                                    if (!dismissed && gen == loadGeneration && nextPlayUri != null) {
                                         player.load(nextPlayUri, res.directUsherUri, 480);
                                     }
                                 }
@@ -501,15 +519,24 @@ final class MultiStreamPipOverlay {
 
     private void showQualityPicker() {
         Activity act = activityRef.get();
-        if (act == null || dismissed) return;
+        if (act == null || act.isFinishing() || act.isDestroyed() || dismissed) return;
         List<String> labels = player.getQualityLabels();
         if (labels.isEmpty()) return;
         String[] items = labels.toArray(new String[0]);
-        SettingsUi.dialog(act)
+        if (activeQualityDialog != null && activeQualityDialog.isShowing()) {
+            try { activeQualityDialog.dismiss(); } catch (Throwable ignored) {}
+        }
+        Dialog dlg = SettingsUi.dialog(act)
                 .setTitle("サブ小窓の画質 (" + displayName + ")")
                 .setItems(items, (dialog, which) -> player.selectQuality(which))
                 .setNegativeButton(android.R.string.cancel, null)
-                .show();
+                .create();
+        activeQualityDialog = dlg;
+        try {
+            dlg.show();
+        } catch (WindowManager.BadTokenException ignored) {
+            activeQualityDialog = null;
+        }
     }
 
     private void applyDanmakuState() {

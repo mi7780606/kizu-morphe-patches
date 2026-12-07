@@ -12,6 +12,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import app.morphe.extension.KizuRuntime;
 import app.morphe.extension.Utils;
@@ -85,6 +86,7 @@ public final class ChannelPoints {
     private static volatile ActiveChannel activeChannel;
     private static volatile String lastSuccessfulClaimKey;
     private static ScheduledFuture<?> pollFuture;
+    private static final AtomicBoolean claimInFlight = new AtomicBoolean(false);
 
     private ChannelPoints() {}
 
@@ -94,12 +96,22 @@ public final class ChannelPoints {
         synchronized (STATE_LOCK) {
             if (pollFuture != null) return;
             pollFuture = KizuRuntime.scheduler().scheduleWithFixedDelay(() -> {
+                if (!Settings.AUTO_CLAIM_CHANNEL_POINTS.get() || !Utils.isAppInForeground()) return;
+                if (!claimInFlight.compareAndSet(false, true)) return;
                 try {
-                    if (Settings.AUTO_CLAIM_CHANNEL_POINTS.get() && Utils.isAppInForeground()) {
-                        claimAvailable(app);
-                    }
+                    KizuRuntime.ioExecutor().execute(() -> {
+                        try {
+                            if (Settings.AUTO_CLAIM_CHANNEL_POINTS.get() && Utils.isAppInForeground()) {
+                                claimAvailable(app);
+                            }
+                        } catch (Throwable error) {
+                            log("watcher error: " + error);
+                        } finally {
+                            claimInFlight.set(false);
+                        }
+                    });
                 } catch (Throwable error) {
-                    log("watcher error: " + error);
+                    claimInFlight.set(false);
                 }
             }, POLL_INTERVAL_MS, POLL_INTERVAL_MS, TimeUnit.MILLISECONDS);
             log("GraphQL auto-claim watcher scheduled; poll=" + (POLL_INTERVAL_MS / 1000L) + "s");

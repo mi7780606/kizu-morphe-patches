@@ -52,6 +52,7 @@ public final class KizuRecommended {
     private static final int TAG_ITEMS = 0x7F7E0001;
     private static final int TAG_THEME = 0x7F7E0002;
     private static final int TAG_BOUND = 0x7F7E0003;
+    private static final int TAG_TAB_LISTENER = 0x7F7E0004;
     private static final int COUNT = 4;
     private static final long CACHE_MS = 5 * 60_000L;
     private static final String GQL_URL = "https://gql.twitch.tv/gql";
@@ -134,7 +135,14 @@ public final class KizuRecommended {
             };
             followingRecycler.addOnLayoutChangeListener(listener);
             View tabStrip = findTabStrip(delegateRoot);
-            if (tabStrip != null) tabStrip.addOnLayoutChangeListener(listener);
+            if (tabStrip != null) {
+                Object prevListener = tabStrip.getTag(TAG_TAB_LISTENER);
+                if (prevListener instanceof View.OnLayoutChangeListener oldListener) {
+                    tabStrip.removeOnLayoutChangeListener(oldListener);
+                }
+                tabStrip.setTag(TAG_TAB_LISTENER, listener);
+                tabStrip.addOnLayoutChangeListener(listener);
+            }
             followingRecycler.post(trigger);
         } else {
             update(delegateRoot, followingRecycler);
@@ -281,6 +289,7 @@ public final class KizuRecommended {
     }
 
     private static void load(Context c, LinearLayout box) {
+        if (box == null || !box.isAttachedToWindow()) return;
         boolean dark = SettingsUi.isDark(c);
         long now = System.currentTimeMillis();
         if (cache != null && now - cachedAt < CACHE_MS) {
@@ -292,6 +301,7 @@ public final class KizuRecommended {
         if (loading) return;
         loading = true;
         final Context app = c.getApplicationContext();
+        final WeakReference<LinearLayout> boxRef = new WeakReference<>(box);
         KizuRuntime.ioExecutor().execute(() -> {
             List<Item> items = fetch(app);
             MAIN.post(() -> {
@@ -299,7 +309,9 @@ public final class KizuRecommended {
                 if (items == null) return;
                 cache = items;
                 cachedAt = System.currentTimeMillis();
-                fill(box, items, SettingsUi.isDark(box.getContext()));
+                LinearLayout target = boxRef.get();
+                if (target == null || !target.isAttachedToWindow()) return;
+                fill(target, items, SettingsUi.isDark(target.getContext()));
             });
         });
     }

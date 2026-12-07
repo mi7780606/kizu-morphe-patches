@@ -1,5 +1,6 @@
 package app.morphe.extension.multistream;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -29,6 +30,7 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
@@ -37,10 +39,16 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Pattern;
 
 import app.morphe.extension.KizuRuntime;
+import app.morphe.extension.Utils;
 import app.morphe.extension.settings.SettingsUi;
 import app.morphe.extension.settings.TwitchUi;
 
@@ -54,9 +62,28 @@ final class ChannelPickerSheet {
     }
 
     private static final long SEARCH_DEBOUNCE_MS = 350L;
+    private static final int MAX_IMAGE_BYTES = 1024 * 1024;
     private static final Pattern VALID_LOGIN_PATTERN = Pattern.compile("^[a-z0-9_]{3,25}$");
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final ThreadPoolExecutor IMAGE_EXECUTOR = createImageExecutor();
+
+    private static ThreadPoolExecutor createImageExecutor() {
+        AtomicInteger ids = new AtomicInteger(1);
+        ThreadFactory factory = r -> {
+            Thread t = new Thread(r, "kizu-picker-img-" + ids.getAndIncrement());
+            t.setPriority(Thread.MIN_PRIORITY);
+            t.setDaemon(true);
+            return t;
+        };
+        ThreadPoolExecutor exec = new ThreadPoolExecutor(
+                2, 2, 15L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(64), factory,
+                new ThreadPoolExecutor.DiscardOldestPolicy());
+        exec.allowCoreThreadTimeOut(true);
+        return exec;
+    }
+
     private static final LruCache<String, Bitmap> THUMB_CACHE = new LruCache<>(3 * 1024 * 1024) {
         @Override
         protected int sizeOf(String key, Bitmap value) {
@@ -66,9 +93,12 @@ final class ChannelPickerSheet {
 
     private ChannelPickerSheet() {}
 
-    static void show(Context context, String titleText, Set<String> activeLogins, OnChannelPicked callback) {
-        if (context == null || callback == null) return;
+    static Dialog show(Context context, String titleText, Set<String> activeLogins, OnChannelPicked callback) {
+        if (context == null || callback == null) return null;
+        Activity hostAct = Utils.findActivity(context);
+        if (hostAct != null && (hostAct.isFinishing() || hostAct.isDestroyed())) return null;
         Dialog dlg = TwitchUi.createBottomSheet(context);
+        final AtomicBoolean sheetClosed = new AtomicBoolean(false);
         Window w = dlg.getWindow();
         if (w != null) {
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
@@ -157,7 +187,12 @@ final class ChannelPickerSheet {
 
         TwitchUi.prepareBottomSheet(dlg, context, root);
         dlg.setContentView(root);
-        dlg.show();
+        try {
+            dlg.show();
+        } catch (WindowManager.BadTokenException ex) {
+            sheetClosed.set(true);
+            return null;
+        }
 
         Context appCtx = context.getApplicationContext();
         AtomicInteger searchSeq = new AtomicInteger(0);
@@ -166,6 +201,7 @@ final class ChannelPickerSheet {
         final Runnable[] pendingDebounce = new Runnable[1];
 
         Runnable renderFollowed = () -> {
+            if (sheetClosed.get()) return;
             subTitle.setText("フォロー中のライブ配信");
             List<MultiStreamApi.ChannelInfo> items = followedCache[0];
             if (items == null) {
@@ -180,7 +216,7 @@ final class ChannelPickerSheet {
             }
             for (MultiStreamApi.ChannelInfo info : items) {
                 boolean active = activeLogins != null && activeLogins.contains(info.login);
-                listBox.addView(buildRow(context, info, active, () -> {
+                listBox.addView(buildRow(context, info, active, sheetClosed, () -> {
                     dlg.dismiss();
                     callback.onPicked(info.login, info.displayName);
                 }));
@@ -237,7 +273,7 @@ final class ChannelPickerSheet {
                     } else {
                         for (MultiStreamApi.ChannelInfo info : results) {
                             boolean active = activeLogins != null && activeLogins.contains(info.login);
-                            listBox.addView(buildRow(context, info, active, () -> {
+                            listBox.addView(buildRow(context, info, active, sheetClosed, () -> {
                                 hideKeyboard(context, edit);
                                 dlg.dismiss();
                                 callback.onPicked(info.login, info.displayName);
@@ -304,6 +340,7 @@ final class ChannelPickerSheet {
         });
 
         dlg.setOnDismissListener(d -> {
+            sheetClosed.set(true);
             searchSeq.incrementAndGet();
             if (pendingDebounce[0] != null) {
                 MAIN.removeCallbacks(pendingDebounce[0]);
@@ -313,16 +350,18 @@ final class ChannelPickerSheet {
 
         // Initial load of followed live channels
         KizuRuntime.ioExecutor().execute(() -> {
+            if (sheetClosed.get()) return;
             List<MultiStreamApi.ChannelInfo> items = MultiStreamApi.fetchFollowedLive(appCtx);
             MAIN.post(() -> {
                 followedCache[0] = items != null ? items : Collections.emptyList();
-                if (!dlg.isShowing()) return;
+                if (sheetClosed.get() || !dlg.isShowing()) return;
                 String cur = edit.getText() == null ? "" : edit.getText().toString().trim();
                 if (cur.isEmpty()) {
                     renderFollowed.run();
                 }
             });
         });
+        return dlg;
     }
 
     private static void showLoading(Context context, LinearLayout listBox) {
@@ -393,7 +432,8 @@ final class ChannelPickerSheet {
         } catch (Throwable ignored) {}
     }
 
-    private static View buildRow(Context c, MultiStreamApi.ChannelInfo info, boolean active, Runnable onClick) {
+    private static View buildRow(Context c, MultiStreamApi.ChannelInfo info, boolean active,
+                                 AtomicBoolean sheetClosed, Runnable onClick) {
         LinearLayout row = new LinearLayout(c);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -413,7 +453,9 @@ final class ChannelPickerSheet {
             ImageView thumb = new ImageView(c);
             thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
             thumbBox.addView(thumb, new FrameLayout.LayoutParams(-1, -1));
-            loadImage(info.previewUrl, thumb);
+            int thumbW = TwitchUi.dp(c, 104f);
+            int thumbH = TwitchUi.dp(c, 58f);
+            loadImage(info.previewUrl, thumb, thumbW, thumbH, sheetClosed);
 
             TextView viewers = new TextView(c);
             viewers.setText("● " + formatViewers(info.viewers));
@@ -444,7 +486,7 @@ final class ChannelPickerSheet {
         avatar.setClipToOutline(true);
         int avSize = TwitchUi.dp(c, info.live ? 18f : 28f);
         nameRow.addView(avatar, new LinearLayout.LayoutParams(avSize, avSize));
-        loadImage(info.avatarUrl, avatar);
+        loadImage(info.avatarUrl, avatar, avSize, avSize, sheetClosed);
 
         String displayLabel = info.displayName;
         if (!info.login.equalsIgnoreCase(info.displayName)) {
@@ -511,8 +553,8 @@ final class ChannelPickerSheet {
         return String.format(Locale.JAPAN, "%,d人", n);
     }
 
-    private static void loadImage(String url, ImageView into) {
-        if (url == null || url.isEmpty()) return;
+    private static void loadImage(String url, ImageView into, int reqW, int reqH, AtomicBoolean sheetClosed) {
+        if (url == null || url.isEmpty() || (sheetClosed != null && sheetClosed.get())) return;
         Bitmap cached = THUMB_CACHE.get(url);
         if (cached != null) {
             into.setImageBitmap(cached);
@@ -520,27 +562,59 @@ final class ChannelPickerSheet {
         }
         into.setTag(url);
         WeakReference<ImageView> ref = new WeakReference<>(into);
-        KizuRuntime.ioExecutor().execute(() -> {
+        IMAGE_EXECUTOR.execute(() -> {
+            if (sheetClosed != null && sheetClosed.get()) return;
+            ImageView precheck = ref.get();
+            if (precheck == null || !url.equals(precheck.getTag())) return;
             HttpURLConnection con = null;
             try {
                 con = (HttpURLConnection) new URL(url).openConnection();
                 con.setConnectTimeout(5000);
                 con.setReadTimeout(7000);
+                int code = con.getResponseCode();
+                if (code < 200 || code >= 300) return;
+                byte[] bytes;
                 try (InputStream in = con.getInputStream()) {
-                    Bitmap bmp = BitmapFactory.decodeStream(in);
-                    if (bmp == null) return;
-                    THUMB_CACHE.put(url, bmp);
-                    MAIN.post(() -> {
-                        ImageView target = ref.get();
-                        if (target != null && url.equals(target.getTag())) {
-                            target.setImageBitmap(bmp);
-                        }
-                    });
+                    ByteArrayOutputStream bufOut = new ByteArrayOutputStream();
+                    byte[] chunk = new byte[4096];
+                    int total = 0;
+                    int n;
+                    while ((n = in.read(chunk)) != -1) {
+                        if (sheetClosed != null && sheetClosed.get()) return;
+                        total += n;
+                        if (total > MAX_IMAGE_BYTES) return;
+                        bufOut.write(chunk, 0, n);
+                    }
+                    bytes = bufOut.toByteArray();
                 }
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                opts.inSampleSize = computeInSampleSize(opts.outWidth, opts.outHeight, reqW, reqH);
+                opts.inJustDecodeBounds = false;
+                Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                if (bmp == null) return;
+                THUMB_CACHE.put(url, bmp);
+                MAIN.post(() -> {
+                    if (sheetClosed != null && sheetClosed.get()) return;
+                    ImageView target = ref.get();
+                    if (target != null && url.equals(target.getTag())) {
+                        target.setImageBitmap(bmp);
+                    }
+                });
             } catch (Throwable ignored) {
             } finally {
                 if (con != null) con.disconnect();
             }
         });
+    }
+
+    private static int computeInSampleSize(int rawW, int rawH, int reqW, int reqH) {
+        int inSampleSize = 1;
+        if (rawW <= 0 || rawH <= 0 || reqW <= 0 || reqH <= 0) return 1;
+        while ((rawH / inSampleSize) > reqH * 2 || (rawW / inSampleSize) > reqW * 2) {
+            inSampleSize *= 2;
+        }
+        return inSampleSize;
     }
 }

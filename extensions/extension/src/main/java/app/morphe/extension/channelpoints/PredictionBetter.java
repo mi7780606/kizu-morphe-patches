@@ -22,6 +22,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import app.morphe.extension.KizuRuntime;
 import app.morphe.extension.Utils;
@@ -60,6 +61,7 @@ public final class PredictionBetter {
 
     private static Context appContext;
     private static ScheduledFuture<?> pollFuture;
+    private static final AtomicBoolean tickInFlight = new AtomicBoolean(false);
     private static boolean listenerRegistered;
     private static final SharedPreferences.OnSharedPreferenceChangeListener PREF_LISTENER =
             (prefs, key) -> {
@@ -98,11 +100,25 @@ public final class PredictionBetter {
         final Context app = appContext;
         pollFuture = KizuRuntime.scheduler().scheduleWithFixedDelay(() -> {
             try {
-                if (KizuSettings.PREDICTION_AUTO.get() && Utils.isAppInForeground()) {
-                    tick(app);
-                }
+                if (!KizuSettings.PREDICTION_AUTO.get() || !Utils.isAppInForeground()) return;
+            } catch (Throwable ignored) {
+                return;
+            }
+            if (!tickInFlight.compareAndSet(false, true)) return;
+            try {
+                KizuRuntime.ioExecutor().execute(() -> {
+                    try {
+                        if (KizuSettings.PREDICTION_AUTO.get() && Utils.isAppInForeground()) {
+                            tick(app);
+                        }
+                    } catch (Throwable e) {
+                        Log.e(TAG, "tick failed", e);
+                    } finally {
+                        tickInFlight.set(false);
+                    }
+                });
             } catch (Throwable e) {
-                Log.e(TAG, "tick failed", e);
+                tickInFlight.set(false);
             }
         }, 0L, POLL_MS, TimeUnit.MILLISECONDS);
     }

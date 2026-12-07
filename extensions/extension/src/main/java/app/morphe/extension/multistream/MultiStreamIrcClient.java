@@ -9,7 +9,9 @@ import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -34,7 +36,9 @@ final class MultiStreamIrcClient {
     private static final String TAG = "KizuMultiIrc";
     private static final String IRC_HOST = "irc.chat.twitch.tv";
     private static final int IRC_PORT = 6697;
+    private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int SOCKET_TIMEOUT_MS = 35_000;
+    private static final int PONG_TIMEOUT_MS = 10_000;
     private static final Random RANDOM = new Random();
 
     interface Listener {
@@ -54,6 +58,7 @@ final class MultiStreamIrcClient {
 
     private volatile boolean closed;
     private volatile boolean authenticated;
+    private volatile int backoffMs = 1500;
     private boolean sessionReady;
     private volatile Socket socket;
     private volatile BufferedWriter writer;
@@ -164,7 +169,7 @@ final class MultiStreamIrcClient {
         });
     }
 
-    void disconnect() {
+    synchronized void disconnect() {
         closed = true;
         Socket s = socket;
         socket = null;
@@ -189,14 +194,15 @@ final class MultiStreamIrcClient {
     }
 
     private void runLoop() {
-        int backoffMs = 1500;
+        backoffMs = 1500;
         while (!closed) {
             Socket s = null;
             try {
                 String authToken = KizuRuntime.readAuthToken(context);
                 String login = authToken.isEmpty() ? "" : MultiStreamApi.resolveCurrentUserLogin(context);
 
-                s = SSLSocketFactory.getDefault().createSocket(IRC_HOST, IRC_PORT);
+                s = SSLSocketFactory.getDefault().createSocket();
+                s.connect(new InetSocketAddress(IRC_HOST, IRC_PORT), CONNECT_TIMEOUT_MS);
                 s.setSoTimeout(SOCKET_TIMEOUT_MS);
                 socket = s;
 
@@ -224,10 +230,26 @@ final class MultiStreamIrcClient {
                 for (String chan : snapshot) {
                     sendRaw("JOIN #" + chan);
                 }
-                backoffMs = 1500;
 
-                String line;
-                while (!closed && (line = br.readLine()) != null) {
+                boolean awaitingPong = false;
+                while (!closed) {
+                    String line;
+                    try {
+                        line = br.readLine();
+                    } catch (SocketTimeoutException timeout) {
+                        if (closed) break;
+                        if (!awaitingPong && sendRaw("PING :kizu")) {
+                            awaitingPong = true;
+                            try { s.setSoTimeout(PONG_TIMEOUT_MS); } catch (Throwable ignored) {}
+                            continue;
+                        }
+                        throw timeout;
+                    }
+                    if (line == null) break;
+                    if (awaitingPong) {
+                        awaitingPong = false;
+                        try { s.setSoTimeout(SOCKET_TIMEOUT_MS); } catch (Throwable ignored) {}
+                    }
                     handleLine(line);
                 }
             } catch (Throwable t) {
@@ -266,6 +288,9 @@ final class MultiStreamIrcClient {
             sendRaw("PONG " + line.substring(5));
             return;
         }
+        if (line.startsWith("PONG ")) {
+            return;
+        }
         String tags = null;
         String rest = line;
         if (rest.startsWith("@")) {
@@ -273,6 +298,10 @@ final class MultiStreamIrcClient {
             if (sp <= 0) return;
             tags = rest.substring(1, sp);
             rest = rest.substring(sp + 1);
+        }
+        if (rest.contains(" 001 ")) {
+            backoffMs = 1500;
+            return;
         }
         int privIdx = rest.indexOf(" PRIVMSG #");
         if (privIdx < 0) return;

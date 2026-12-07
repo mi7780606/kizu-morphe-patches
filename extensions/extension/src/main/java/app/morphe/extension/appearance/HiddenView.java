@@ -6,6 +6,7 @@ import android.os.Looper;
 import android.view.View;
 import android.view.ViewTreeObserver;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -49,7 +50,7 @@ public final class HiddenView implements ViewTreeObserver.OnPreDrawListener, Vie
                 }
             };
 
-    private final View view;
+    private final WeakReference<View> viewRef;
     private final Condition condition;
     private final boolean restore;
     private final int hiddenVisibility;
@@ -60,7 +61,7 @@ public final class HiddenView implements ViewTreeObserver.OnPreDrawListener, Vie
     private ViewTreeObserver observer;
 
     private HiddenView(View view, Condition condition, boolean restore, int hiddenVisibility) {
-        this.view = view;
+        this.viewRef = new WeakReference<>(view);
         this.condition = condition;
         this.restore = restore;
         this.hiddenVisibility = hiddenVisibility;
@@ -117,6 +118,11 @@ public final class HiddenView implements ViewTreeObserver.OnPreDrawListener, Vie
     }
 
     private void scheduleEnforce() {
+        View view = viewRef.get();
+        if (view == null) {
+            detachObserver(null);
+            return;
+        }
         if (!condition.shouldHide(view)) {
             update();
             return;
@@ -146,16 +152,21 @@ public final class HiddenView implements ViewTreeObserver.OnPreDrawListener, Vie
 
     @Override
     public void onViewDetachedFromWindow(View detached) {
-        detachObserver();
+        detachObserver(detached);
     }
 
     @Override
     public boolean onPreDraw() {
+        if (viewRef.get() == null) {
+            detachObserver(null);
+            return true;
+        }
         return !update();
     }
 
     private void attachObserver() {
-        if (!view.isAttachedToWindow()) return;
+        View view = viewRef.get();
+        if (view == null || !view.isAttachedToWindow()) return;
         if (observer != null && observer.isAlive()) return;
         ViewTreeObserver vto = view.getViewTreeObserver();
         if (vto != null && vto.isAlive()) {
@@ -164,16 +175,29 @@ public final class HiddenView implements ViewTreeObserver.OnPreDrawListener, Vie
         }
     }
 
-    private void detachObserver() {
+    private void detachObserver(View detachedView) {
         if (observer != null) {
             if (observer.isAlive()) {
                 observer.removeOnPreDrawListener(this);
+            } else {
+                View target = detachedView != null ? detachedView : viewRef.get();
+                if (target != null) {
+                    ViewTreeObserver current = target.getViewTreeObserver();
+                    if (current != null && current.isAlive()) {
+                        current.removeOnPreDrawListener(this);
+                    }
+                }
             }
             observer = null;
         }
     }
 
     private boolean update() {
+        View view = viewRef.get();
+        if (view == null) {
+            detachObserver(null);
+            return false;
+        }
         if (condition.shouldHide(view)) {
             attachObserver();
             boolean changed = false;
@@ -192,7 +216,7 @@ public final class HiddenView implements ViewTreeObserver.OnPreDrawListener, Vie
             hiddenByUs = true;
             return changed;
         }
-        detachObserver();
+        detachObserver(view);
         if (!hiddenByUs) return false;
         hiddenByUs = false;
         if (!restore) return false;
