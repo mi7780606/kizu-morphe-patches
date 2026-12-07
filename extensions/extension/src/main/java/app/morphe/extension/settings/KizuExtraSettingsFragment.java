@@ -251,19 +251,29 @@ public class KizuExtraSettingsFragment extends PreferenceFragment {
         return count == 0 ? "未設定（本文と完全一致したコメントだけ非表示）" : count + "件登録中（完全一致のみ非表示）";
     }
 
+    private static int readIntSafely(android.content.SharedPreferences sp, String key, int def, int min, int max) {
+        if (sp == null) return def;
+        try {
+            int val = sp.getInt(key, def);
+            return val < min || val > max ? def : val;
+        } catch (ClassCastException ex) {
+            return def;
+        }
+    }
+
     private void addNumber(PreferenceScreen screen, String title, String hint, String key,
             int def, int min, int max) {
         Preference p = new Preference(SettingsUi.preferenceContext(screen.getContext()));
         p.setTitle(title);
         android.content.SharedPreferences sp = getPreferenceManager().getSharedPreferences();
-        p.setSummary(String.valueOf(sp.getInt(key, def)));
+        p.setSummary(String.valueOf(readIntSafely(sp, key, def, min, max)));
         p.setOnPreferenceClickListener(clicked -> {
             Activity a = getActivity();
             if (a == null) return true;
             EditText text = TwitchUi.createPillInput(a, hint);
             text.setInputType(InputType.TYPE_CLASS_NUMBER);
             text.setSingleLine(true);
-            text.setText(String.valueOf(sp.getInt(key, def)));
+            text.setText(String.valueOf(readIntSafely(sp, key, def, min, max)));
             text.setSelection(text.length());
             FrameLayout box = new FrameLayout(a);
             box.setPadding(0, SettingsUi.dp(a, 4), 0, 0);

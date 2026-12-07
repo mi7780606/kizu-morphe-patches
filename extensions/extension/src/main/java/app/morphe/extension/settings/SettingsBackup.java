@@ -16,9 +16,14 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Locale;
@@ -26,6 +31,7 @@ import java.util.Map;
 import java.util.Set;
 
 import app.morphe.extension.Utils;
+import io.github.bakwudo.uyu.extension.settings.KizuSettings;
 
 /**
  * Kizu: 設定のエクスポート / インポート。
@@ -38,6 +44,22 @@ public final class SettingsBackup {
     private static final String FORMAT = "kizu-settings";
     private static final int VERSION = 1;
     private static final int MAX_BYTES = 2 * 1024 * 1024;
+    private static final Set<String> SECRET_KEYS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("kizu_tv_token", "kizu_tv_device_id", "watchlog_api_key")));
+
+    private static volatile Map<String, SettingSpec> knownSettingsCache;
+
+    private static final class SettingSpec {
+        final String type;
+        final int min;
+        final int max;
+
+        SettingSpec(String type, int min, int max) {
+            this.type = type;
+            this.min = min;
+            this.max = max;
+        }
+    }
 
     private SettingsBackup() {
     }
@@ -94,6 +116,8 @@ public final class SettingsBackup {
         try {
             JSONObject values = new JSONObject();
             for (Map.Entry<String, ?> e : prefs(activity).getAll().entrySet()) {
+                String key = e.getKey();
+                if (key == null || SECRET_KEYS.contains(key)) continue;
                 Object v = e.getValue();
                 if (v == null) continue;
                 JSONObject item = new JSONObject();
@@ -178,18 +202,197 @@ public final class SettingsBackup {
         }
         JSONObject root = new JSONObject(new String(buffer.toByteArray(), StandardCharsets.UTF_8));
         if (!FORMAT.equals(root.optString("format"))) throw new IllegalStateException("not a kizu settings file");
+        Object rawVersion = root.opt("version");
+        if (!(rawVersion instanceof Number)
+                || ((Number) rawVersion).intValue() != VERSION
+                || ((Number) rawVersion).doubleValue() != VERSION) {
+            throw new IllegalStateException("unsupported settings version: " + rawVersion);
+        }
         JSONObject values = root.optJSONObject("values");
         if (values == null) throw new IllegalStateException("no values");
-        return values;
+        return sanitizeValues(values);
+    }
+
+    private static JSONObject sanitizeValues(JSONObject rawValues) throws Exception {
+        Map<String, SettingSpec> known = knownSettings();
+        JSONObject sanitized = new JSONObject();
+        Iterator<String> keys = rawValues.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            if (key == null || key.isEmpty() || SECRET_KEYS.contains(key)) continue;
+            JSONObject item = rawValues.optJSONObject(key);
+            if (item == null || !item.has("v") || item.isNull("v")) continue;
+            String t = item.optString("t", "");
+            Object val = item.opt("v");
+            SettingSpec spec = known.get(key);
+            JSONObject clean = new JSONObject();
+            if (spec != null) {
+                if (!spec.type.equals(t)) continue;
+                if ("b".equals(t)) {
+                    if (!(val instanceof Boolean)) continue;
+                    clean.put("t", "b");
+                    clean.put("v", val);
+                } else if ("i".equals(t)) {
+                    Integer iv = toExactInt(val);
+                    if (iv == null || iv < spec.min || iv > spec.max) continue;
+                    clean.put("t", "i");
+                    clean.put("v", iv);
+                } else if ("s".equals(t)) {
+                    if (!(val instanceof String)) continue;
+                    clean.put("t", "s");
+                    clean.put("v", val);
+                } else {
+                    continue;
+                }
+            } else {
+                switch (t) {
+                    case "b":
+                        if (!(val instanceof Boolean)) continue;
+                        clean.put("t", "b");
+                        clean.put("v", val);
+                        break;
+                    case "i": {
+                        Integer iv = toExactInt(val);
+                        if (iv == null) continue;
+                        clean.put("t", "i");
+                        clean.put("v", iv);
+                        break;
+                    }
+                    case "l": {
+                        Long lv = toExactLong(val);
+                        if (lv == null) continue;
+                        clean.put("t", "l");
+                        clean.put("v", lv);
+                        break;
+                    }
+                    case "f":
+                        if (!(val instanceof Number) || !Double.isFinite(((Number) val).doubleValue())) {
+                            continue;
+                        }
+                        clean.put("t", "f");
+                        clean.put("v", ((Number) val).doubleValue());
+                        break;
+                    case "s":
+                        if (!(val instanceof String)) continue;
+                        clean.put("t", "s");
+                        clean.put("v", val);
+                        break;
+                    case "ss": {
+                        if (!(val instanceof JSONArray)) continue;
+                        JSONArray arr = (JSONArray) val;
+                        JSONArray copy = new JSONArray();
+                        boolean valid = true;
+                        for (int i = 0; i < arr.length(); i++) {
+                            Object elem = arr.opt(i);
+                            if (!(elem instanceof String)) {
+                                valid = false;
+                                break;
+                            }
+                            copy.put(elem);
+                        }
+                        if (!valid) continue;
+                        clean.put("t", "ss");
+                        clean.put("v", copy);
+                        break;
+                    }
+                    default:
+                        continue;
+                }
+            }
+            sanitized.put(key, clean);
+        }
+        return sanitized;
+    }
+
+    private static Integer toExactInt(Object val) {
+        if (val instanceof Integer) return (Integer) val;
+        if (val instanceof Long) {
+            long l = (Long) val;
+            return (l >= Integer.MIN_VALUE && l <= Integer.MAX_VALUE) ? (int) l : null;
+        }
+        if (val instanceof Number) {
+            double d = ((Number) val).doubleValue();
+            if (!Double.isFinite(d) || d != Math.rint(d)
+                    || d < Integer.MIN_VALUE || d > Integer.MAX_VALUE) {
+                return null;
+            }
+            return (int) d;
+        }
+        return null;
+    }
+
+    private static Long toExactLong(Object val) {
+        if (val instanceof Long) return (Long) val;
+        if (val instanceof Integer) return ((Integer) val).longValue();
+        if (val instanceof Number) {
+            double d = ((Number) val).doubleValue();
+            if (!Double.isFinite(d) || d != Math.rint(d)
+                    || d < Long.MIN_VALUE || d > Long.MAX_VALUE) {
+                return null;
+            }
+            return (long) d;
+        }
+        return null;
+    }
+
+    private static Map<String, SettingSpec> knownSettings() {
+        Map<String, SettingSpec> cached = knownSettingsCache;
+        if (cached != null) return cached;
+        Map<String, SettingSpec> map = new HashMap<>();
+        collectSettings(map, Settings.class);
+        collectSettings(map, io.github.bakwudo.uyu.extension.settings.Settings.class);
+        collectSettings(map, KizuSettings.class);
+        Map<String, SettingSpec> unmodifiable = Collections.unmodifiableMap(map);
+        knownSettingsCache = unmodifiable;
+        return unmodifiable;
+    }
+
+    private static void collectSettings(Map<String, SettingSpec> out, Class<?> holder) {
+        for (Field f : holder.getFields()) {
+            if (!Modifier.isStatic(f.getModifiers())) continue;
+            try {
+                Object obj = f.get(null);
+                if (obj instanceof BooleanSetting) {
+                    out.put(((BooleanSetting) obj).key, new SettingSpec("b", 0, 0));
+                } else if (obj instanceof IntSetting) {
+                    IntSetting s = (IntSetting) obj;
+                    out.put(s.key, new SettingSpec("i", s.min, s.max));
+                } else if (obj instanceof StringSetting) {
+                    out.put(((StringSetting) obj).key, new SettingSpec("s", 0, 0));
+                } else if (obj instanceof io.github.bakwudo.uyu.extension.settings.BooleanSetting) {
+                    out.put(((io.github.bakwudo.uyu.extension.settings.BooleanSetting) obj).key,
+                            new SettingSpec("b", 0, 0));
+                } else if (obj instanceof io.github.bakwudo.uyu.extension.settings.IntSetting) {
+                    io.github.bakwudo.uyu.extension.settings.IntSetting s =
+                            (io.github.bakwudo.uyu.extension.settings.IntSetting) obj;
+                    out.put(s.key, new SettingSpec("i", s.min, s.max));
+                } else if (obj instanceof io.github.bakwudo.uyu.extension.settings.StringSetting) {
+                    out.put(((io.github.bakwudo.uyu.extension.settings.StringSetting) obj).key,
+                            new SettingSpec("s", 0, 0));
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private static void apply(Activity activity, JSONObject values) {
         try {
-            SharedPreferences.Editor editor = prefs(activity).edit();
+            SharedPreferences sp = prefs(activity);
+            Map<String, ?> existing = sp.getAll();
+            Map<String, Object> preservedSecrets = new HashMap<>();
+            for (String secretKey : SECRET_KEYS) {
+                Object secretVal = existing.get(secretKey);
+                if (secretVal != null) {
+                    preservedSecrets.put(secretKey, secretVal);
+                }
+            }
+            SharedPreferences.Editor editor = sp.edit();
+            editor.clear();
             int count = 0;
             Iterator<String> keys = values.keys();
             while (keys.hasNext()) {
                 String key = keys.next();
+                if (key == null || SECRET_KEYS.contains(key)) continue;
                 JSONObject item = values.optJSONObject(key);
                 if (item == null) continue;
                 String t = item.optString("t");
@@ -221,11 +424,34 @@ public final class SettingsBackup {
                 }
                 count++;
             }
+            for (Map.Entry<String, Object> secret : preservedSecrets.entrySet()) {
+                putRawPrefValue(editor, secret.getKey(), secret.getValue());
+            }
             editor.apply();
             toast(activity, "設定をインポートしました（" + count + "件）。反映されない項目はアプリを再起動してください");
         } catch (Exception ex) {
             Utils.logError("Settings import: apply failed", ex);
             toast(activity, "インポートに失敗しました");
+        }
+    }
+
+    private static void putRawPrefValue(SharedPreferences.Editor editor, String key, Object val) {
+        if (val instanceof Boolean) {
+            editor.putBoolean(key, (Boolean) val);
+        } else if (val instanceof Integer) {
+            editor.putInt(key, (Integer) val);
+        } else if (val instanceof Long) {
+            editor.putLong(key, (Long) val);
+        } else if (val instanceof Float) {
+            editor.putFloat(key, (Float) val);
+        } else if (val instanceof String) {
+            editor.putString(key, (String) val);
+        } else if (val instanceof Set) {
+            Set<String> copy = new HashSet<>();
+            for (Object o : (Set<?>) val) {
+                if (o != null) copy.add(String.valueOf(o));
+            }
+            editor.putStringSet(key, copy);
         }
     }
 

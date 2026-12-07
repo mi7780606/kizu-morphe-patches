@@ -26,6 +26,10 @@ jobs:
           REPO: ${{ github.repository }}
           RELEASE_BODY: ${{ github.event.release.body }}
         run: |
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
           VERSION="${TAG#v}"
           python3 - <<'PY'
           import json
@@ -59,7 +63,13 @@ jobs:
           mv gradle.properties.tmp gradle.properties
 
       - name: Commit prerelease metadata
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: ${TAG}" >&2
+            exit 1
+          fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add patches-bundle.json patches-list.json gradle.properties
@@ -67,5 +77,5 @@ jobs:
             echo 'No prerelease metadata changes.'
             exit 0
           fi
-          git commit -m "chore: sync prerelease metadata for ${{ github.event.release.tag_name }}"
+          git commit -m "chore: sync prerelease metadata for ${TAG}"
           git push origin HEAD:dev

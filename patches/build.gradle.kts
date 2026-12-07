@@ -4,10 +4,10 @@ patches {
     about {
         name = "Kizu Twitch Patches"
         description = "Twitch Android patches for Kizu enhancements."
-        source = "https://github.com/K8R8TO/kizu-morphe-patches.git"
+        source = "https://github.com/mi7780606/kizu-morphe-patches.git"
         author = "Kizu"
-        contact = "https://github.com/K8R8TO"
-        website = "https://github.com/K8R8TO/kizu-morphe-patches"
+        contact = "https://github.com/mi7780606"
+        website = "https://github.com/mi7780606/kizu-morphe-patches"
         license = "GPLv3"
     }
 }

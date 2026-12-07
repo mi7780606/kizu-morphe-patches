@@ -15,9 +15,7 @@ jobs:
     name: Release
     permissions:
       contents: write
-      packages: write
-      id-token: write
-      attestations: write
+      packages: read
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -53,7 +51,8 @@ jobs:
           plist = json.loads(pathlib.Path("patches-list.json").read_text())
           if bundle.get("version") != v or plist.get("version") != v:
               raise SystemExit(f"Version mismatch: gradle={v}, bundle={bundle.get('version')}, list={plist.get('version')}")
-          expected = f"https://github.com/K8R8TO/kizu-morphe-patches/releases/download/v{v}/patches-{v}.mpp"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          expected = f"https://github.com/{repo}/releases/download/v{v}/patches-{v}.mpp"
           if bundle.get("download_url") != expected:
               raise SystemExit("patches-bundle.json download_url does not match release version")
           PY
@@ -62,7 +61,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          git tag -f "v${VERSION}" "${GITHUB_SHA}"
+          git tag -f "v${VERSION}" "$(git rev-parse HEAD)"
 
       - name: Build
         env:
@@ -82,7 +81,8 @@ jobs:
           plist = json.loads(pathlib.Path("patches-list.json").read_text())
           assert bundle.get("version") == v, f"bundle version changed during build: {bundle.get('version')}"
           assert plist.get("version") == v, f"patch list version changed during build: {plist.get('version')}"
-          expected = f"https://github.com/K8R8TO/kizu-morphe-patches/releases/download/v{v}/patches-{v}.mpp"
+          repo = os.environ["GITHUB_REPOSITORY"]
+          expected = f"https://github.com/{repo}/releases/download/v{v}/patches-{v}.mpp"
           assert bundle.get("download_url") == expected, "bundle download URL changed during build"
           PY
 
@@ -105,6 +105,7 @@ jobs:
           fi
 
       - name: Publish release asset
+        if: steps.tag.outputs.exists != 'true'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.version.outputs.version }}
@@ -113,7 +114,7 @@ jobs:
           body: Kizu release ${{ steps.version.outputs.version }}.
           files: patches/build/libs/patches-${{ steps.version.outputs.version }}.mpp
           fail_on_unmatched_files: true
-          overwrite_files: true
+          overwrite_files: false
           make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
