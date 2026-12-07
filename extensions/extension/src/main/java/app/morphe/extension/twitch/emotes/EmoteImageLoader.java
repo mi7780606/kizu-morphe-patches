@@ -108,7 +108,6 @@ final class EmoteImageLoader {
             executor.execute(() -> load(applicationContext, emote, targetDimension));
         } catch (RejectedExecutionException ignored) {
             loading.remove(emote.url);
-            failedUntil.put(emote.url, System.currentTimeMillis() + RETRY_BACKOFF_MS);
         }
     }
 
@@ -134,7 +133,7 @@ final class EmoteImageLoader {
             memory.put(emote.url, data);
             failedUntil.remove(emote.url);
             succeeded = true;
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             failedUntil.put(emote.url, System.currentTimeMillis() + RETRY_BACKOFF_MS);
         } finally {
             loading.remove(emote.url);

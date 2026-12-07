@@ -10,6 +10,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.LocaleList;
 import android.provider.OpenableColumns;
+import android.util.LruCache;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -41,6 +42,9 @@ import io.github.bakwudo.uyu.extension.Utils;
 public final class DanmakuFonts {
     private static final String FILE_PREFIX = "file:";
     private static final String IMPORT_DIR = "uyu_fonts";
+    private static final long MAX_IMPORT_BYTES = 25L * 1024 * 1024;
+    private static final int MAX_TABLE_COUNT = 256;
+    private static final int MAX_AXIS_COUNT = 64;
 
     private static final String[][] FAMILIES = {
             {"", "システム標準"},
@@ -63,7 +67,7 @@ public final class DanmakuFonts {
     }
 
     /** Typefaces by setting and weight. Settings change often while a slider is dragged. */
-    private static final Map<String, Typeface> typefaces = new HashMap<>();
+    private static final LruCache<String, Typeface> typefaces = new LruCache<>(32);
     private static final Map<String, Boolean> weightAxisCache = new ConcurrentHashMap<>();
     private static volatile List<Choice> systemChoicesCache;
 
@@ -138,31 +142,48 @@ public final class DanmakuFonts {
 
     private static boolean detectWeightAxis(File file, int collectionIndex) {
         try (RandomAccessFile font = new RandomAccessFile(file, "r")) {
+            long fileLen = font.length();
+            if (fileLen < 12) return false;
             long fontOffset = 0;
             if (font.readInt() == 0x74746366 /* ttcf */) {
+                if (fileLen < 16) return false;
                 font.seek(8);
                 int fontCount = font.readInt();
-                if (collectionIndex < 0 || collectionIndex >= fontCount) return false;
-                font.seek(12 + 4L * collectionIndex);
+                if (fontCount <= 0 || fontCount > 1024 || collectionIndex < 0 || collectionIndex >= fontCount) {
+                    return false;
+                }
+                long offsetPos = 12L + 4L * collectionIndex;
+                if (offsetPos + 4 > fileLen) return false;
+                font.seek(offsetPos);
                 fontOffset = font.readInt() & 0xFFFFFFFFL;
             }
 
+            if (fontOffset + 12 > fileLen) return false;
             font.seek(fontOffset + 4);
             int tableCount = font.readUnsignedShort();
+            if (tableCount <= 0 || tableCount > MAX_TABLE_COUNT) return false;
             for (int i = 0; i < tableCount; i++) {
-                font.seek(fontOffset + 12 + 16L * i);
+                long entryPos = fontOffset + 12L + 16L * i;
+                if (entryPos + 16 > fileLen) return false;
+                font.seek(entryPos);
                 int tag = font.readInt();
                 font.readInt(); // checksum
                 long tableOffset = font.readInt() & 0xFFFFFFFFL;
                 if (tag != 0x66766172 /* fvar */) continue;
 
+                if (tableOffset + 12 > fileLen) return false;
                 font.seek(tableOffset + 4);
                 int axesOffset = font.readUnsignedShort();
                 font.readUnsignedShort(); // reserved
                 int axisCount = font.readUnsignedShort();
                 int axisSize = font.readUnsignedShort();
+                if (axisCount <= 0 || axisCount > MAX_AXIS_COUNT || axisSize < 4 || axisSize > 256) {
+                    return false;
+                }
                 for (int axis = 0; axis < axisCount; axis++) {
-                    font.seek(tableOffset + axesOffset + (long) axis * axisSize);
+                    long axisPos = tableOffset + axesOffset + (long) axis * axisSize;
+                    if (axisPos + 4 > fileLen) return false;
+                    font.seek(axisPos);
                     if (font.readInt() == 0x77676874 /* wght */) return true;
                 }
                 return false;
@@ -282,24 +303,48 @@ public final class DanmakuFonts {
         File dir = importDir(context);
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("Cannot create " + dir);
         File target = new File(dir, name);
+        File tmp = new File(dir, "." + name + ".tmp");
 
-        try (InputStream in = resolver.openInputStream(uri);
-             OutputStream out = new FileOutputStream(target)) {
+        try (InputStream in = resolver.openInputStream(uri)) {
             if (in == null) throw new IOException("Cannot open " + uri);
-            byte[] buffer = new byte[16 * 1024];
-            int read;
-            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+            try (OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buffer = new byte[16 * 1024];
+                long total = 0;
+                int read;
+                while ((read = in.read(buffer)) != -1) {
+                    total += read;
+                    if (total > MAX_IMPORT_BYTES) {
+                        throw new IOException("Font file exceeds size limit");
+                    }
+                    out.write(buffer, 0, read);
+                }
+            }
+        } catch (IOException ex) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw ex;
+        }
+
+        if (new Typeface.Builder(tmp).build() == null) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            return null;
+        }
+
+        if (!tmp.renameTo(target)) {
+            //noinspection ResultOfMethodCallIgnored
+            target.delete();
+            if (!tmp.renameTo(target)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                throw new IOException("Cannot replace " + target);
+            }
         }
 
         synchronized (DanmakuFonts.class) {
             // A file imported again under the same name replaces the old one.
-            typefaces.clear();
+            typefaces.evictAll();
             weightAxisCache.remove(target.getAbsolutePath() + "#0");
-        }
-        if (new Typeface.Builder(target).build() == null) {
-            //noinspection ResultOfMethodCallIgnored
-            target.delete();
-            return null;
         }
         return FILE_PREFIX + target.getAbsolutePath() + "#0";
     }

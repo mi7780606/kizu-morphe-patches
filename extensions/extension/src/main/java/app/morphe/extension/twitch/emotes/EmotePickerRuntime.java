@@ -33,6 +33,10 @@ public final class EmotePickerRuntime {
     private EmotePickerRuntime() {}
 
     public static void begin(Object owner, String id) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            MAIN.post(() -> begin(owner, id));
+            return;
+        }
         presenter = new WeakReference<>(owner);
         delegate.clear();
         root.clear();
@@ -45,6 +49,10 @@ public final class EmotePickerRuntime {
     }
 
     public static void close(Object owner) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            MAIN.post(() -> close(owner));
+            return;
+        }
         if (presenter.get() != owner) return;
         presenter.clear();
         delegate.clear();
@@ -146,16 +154,20 @@ public final class EmotePickerRuntime {
     }
 
     static void refresh(String changedChannel) {
-        if (changedChannel != null && !changedChannel.equals(channel)) return;
-        Object owner = presenter.get();
-        View view = root.get();
-        if (owner == null || !received || view == null || !view.isAttachedToWindow()) return;
-        List<?> snapshot = original;
-        boolean visible = channelVisible;
-        MAIN.post(() -> { if (owner == presenter.get()) EmotePickerBridge.publish(owner, snapshot, visible); });
+        MAIN.post(() -> {
+            if (changedChannel != null && !changedChannel.equals(channel)) return;
+            Object owner = presenter.get();
+            View view = root.get();
+            if (owner == null || !received || view == null || !view.isAttachedToWindow()) return;
+            EmotePickerBridge.publish(owner, original, channelVisible);
+        });
     }
 
     private static void updateButtons() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            MAIN.post(EmotePickerRuntime::updateButtons);
+            return;
+        }
         for (int index = 0; index < 3; index++) {
             WeakReference<ImageView> ref = buttons[index];
             ImageView button = ref == null ? null : ref.get();

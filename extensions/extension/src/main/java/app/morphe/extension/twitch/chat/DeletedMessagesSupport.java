@@ -240,7 +240,7 @@ public final class DeletedMessagesSupport {
                         String id = String.valueOf(value);
                         if (!id.isEmpty()) return id;
                     }
-                    break;
+                    return null;
                 } catch (NoSuchFieldException ignored) {}
                   catch (Throwable ignored) {}
             }
@@ -249,11 +249,15 @@ public final class DeletedMessagesSupport {
         if (cached == MISSING_FIELD) {
             return null;
         }
-        String parsed = readMessageIdFromDataClassString(model);
+        String rawString = null;
+        try { rawString = String.valueOf(model); } catch (Throwable ignored) {}
+        String parsed = readMessageIdFromDataClassString(rawString);
         if (parsed != null) {
             Field discovered = discoverStringFieldWithValue(type, model, parsed);
-            MESSAGE_ID_FIELDS.putIfAbsent(type, discovered != null ? discovered : MISSING_FIELD);
-        } else {
+            if (discovered != null) {
+                MESSAGE_ID_FIELDS.putIfAbsent(type, discovered);
+            }
+        } else if (rawString != null && !rawString.contains("messageId=") && MISSING_FIELD != null) {
             MESSAGE_ID_FIELDS.putIfAbsent(type, MISSING_FIELD);
         }
         return parsed;
@@ -283,13 +287,14 @@ public final class DeletedMessagesSupport {
         return firstMatch;
     }
 
-    private static String readMessageIdFromDataClassString(Object model) {
+    private static String readMessageIdFromDataClassString(String value) {
+        if (value == null) return null;
         try {
-            String value = String.valueOf(model);
             int marker = value.indexOf("MessageRecyclerItem(messageId=");
+            int fallback = marker < 0 ? value.indexOf("messageId=") : -1;
             int start = marker >= 0
                     ? marker + "MessageRecyclerItem(messageId=".length()
-                    : value.indexOf("messageId=");
+                    : (fallback >= 0 ? fallback + "messageId=".length() : -1);
             if (start < 0) return null;
 
             int end = value.indexOf(", sourceChannelId=", start);
@@ -360,6 +365,7 @@ public final class DeletedMessagesSupport {
     public static void applyGrayFilter(Drawable drawable) {
         if (drawable == null) return;
         try {
+            drawable.mutate();
             drawable.setColorFilter(GRAY_FILTER);
         } catch (Throwable ignored) {}
     }
@@ -449,7 +455,7 @@ public final class DeletedMessagesSupport {
         String style = normalizeStyle();
 
         if ("strikethrough".equals(style)) {
-            start = findMessageBodyStart(text);
+            if (start <= 0) start = findMessageBodyStart(text);
             if (start >= end) return;
             for (StrikethroughSpan span : text.getSpans(start, end, StrikethroughSpan.class)) {
                 int spanStart = text.getSpanStart(span);

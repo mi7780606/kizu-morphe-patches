@@ -92,7 +92,7 @@ public final class DanmakuPatch {
 
     public static void onMessagesReceived(String channelId, List<?> messages, boolean fromHistory) {
         try {
-            NgWordFilter.filter(messages);
+            messages = NgWordFilter.filter(messages);
         } catch (Throwable ignored) {}
         if (messages == null || messages.isEmpty()) return;
         try {

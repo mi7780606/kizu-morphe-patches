@@ -3,12 +3,14 @@ package io.github.bakwudo.uyu.extension.danmaku;
 import android.content.SharedPreferences;
 import android.util.Log;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 
+import io.github.bakwudo.uyu.extension.Utils;
 import io.github.bakwudo.uyu.extension.settings.KizuSettings;
 import io.github.bakwudo.uyu.extension.settings.Setting;
 
@@ -31,25 +33,33 @@ public final class NgWordFilter {
         if (!initialized) {
             synchronized (NgWordFilter.class) {
                 if (!initialized) {
-                    initialized = true;
-                    Setting.addChangeListener(PREF_LISTENER);
-                    reload();
+                    if (Utils.getContext() == null) {
+                        return cachedWords;
+                    }
+                    try {
+                        Setting.addChangeListener(PREF_LISTENER);
+                        if (reload()) {
+                            initialized = true;
+                        }
+                    } catch (Throwable ignored) {
+                        return cachedWords;
+                    }
                 }
             }
         }
         return cachedWords;
     }
 
-    private static void reload() {
+    private static boolean reload() {
         String raw;
         try {
             raw = KizuSettings.NG_WORDS.get();
         } catch (Throwable t) {
-            return;
+            return false;
         }
         if (raw == null || raw.isEmpty()) {
             cachedWords = Collections.emptySet();
-            return;
+            return true;
         }
         Set<String> set = new HashSet<>();
         for (String line : raw.split("\n")) {
@@ -57,6 +67,7 @@ public final class NgWordFilter {
             if (!w.isEmpty()) set.add(w);
         }
         cachedWords = set.isEmpty() ? Collections.emptySet() : set;
+        return true;
     }
 
     /** テキスト単体がNGワードと完全一致するか判定する（マルチ視聴の弾幕フィルタ用） */
@@ -68,21 +79,30 @@ public final class NgWordFilter {
         return !ng.isEmpty() && ng.contains(trimmed);
     }
 
-    /** DanmakuPatch.onMessagesReceived の先頭から呼ぶ。リストを直接書き換える */
-    public static void filter(List<?> messages) {
-        if (messages == null || messages.isEmpty()) return;
+    /** DanmakuPatch.onMessagesReceived の先頭から呼ぶ。読み取り専用リストの場合は新しいリストを返す */
+    public static List<?> filter(List<?> messages) {
+        if (messages == null || messages.isEmpty()) return messages;
         Set<String> ng = words();
-        if (ng.isEmpty()) return;
+        if (ng.isEmpty()) return messages;
         try {
             Iterator<?> it = messages.iterator();
             while (it.hasNext()) {
                 String body = body(it.next());
                 if (body != null && ng.contains(body)) it.remove();
             }
+            return messages;
         } catch (UnsupportedOperationException e) {
-            Log.i(TAG, "list is read-only, skipped");
+            ArrayList<Object> filtered = new ArrayList<>(messages.size());
+            for (Object msg : messages) {
+                String body = body(msg);
+                if (body == null || !ng.contains(body)) {
+                    filtered.add(msg);
+                }
+            }
+            return filtered;
         } catch (Throwable t) {
             Log.e(TAG, "filter failed", t);
+            return messages;
         }
     }
 

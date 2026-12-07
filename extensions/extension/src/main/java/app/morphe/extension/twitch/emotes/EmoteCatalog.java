@@ -60,21 +60,38 @@ final class EmoteCatalog {
     }
 
     void ensureLoaded(Context context, String channelId) {
+        if (!EmoteSupport.providerEnabled(0)
+                && !EmoteSupport.providerEnabled(1)
+                && !EmoteSupport.providerEnabled(2)) {
+            return;
+        }
         Context applicationContext = context.getApplicationContext();
         long now = System.currentTimeMillis();
-        schedule(globalSevenTv, now, () -> loadGlobalSevenTv(applicationContext));
-        schedule(globalBetterTtv, now, () -> loadGlobalBetterTtv(applicationContext));
-        schedule(globalFfz, now, () -> loadGlobalFfz(applicationContext));
+        if (EmoteSupport.providerEnabled(1)) {
+            schedule(globalSevenTv, now, () -> loadGlobalSevenTv(applicationContext));
+        }
+        if (EmoteSupport.providerEnabled(0)) {
+            schedule(globalBetterTtv, now, () -> loadGlobalBetterTtv(applicationContext));
+        }
+        if (EmoteSupport.providerEnabled(2)) {
+            schedule(globalFfz, now, () -> loadGlobalFfz(applicationContext));
+        }
 
         if (channelId == null) {
             return;
         }
         ChannelState channel = getChannel(channelId, true);
-        schedule(channel.sevenTv, now, () -> loadChannelSevenTv(applicationContext, channelId, channel));
-        schedule(channel.betterTtv, now,
-                () -> loadChannelBetterTtv(applicationContext, channelId, channel));
-        schedule(channel.ffz, now,
-                () -> loadChannelFfz(applicationContext, channelId, channel));
+        if (EmoteSupport.providerEnabled(1)) {
+            schedule(channel.sevenTv, now, () -> loadChannelSevenTv(applicationContext, channelId, channel));
+        }
+        if (EmoteSupport.providerEnabled(0)) {
+            schedule(channel.betterTtv, now,
+                    () -> loadChannelBetterTtv(applicationContext, channelId, channel));
+        }
+        if (EmoteSupport.providerEnabled(2)) {
+            schedule(channel.ffz, now,
+                    () -> loadChannelFfz(applicationContext, channelId, channel));
+        }
     }
 
     Map<String, Emote> providerSnapshot(String channelId, int provider) {
@@ -141,28 +158,37 @@ final class EmoteCatalog {
     }
 
     Emote find(String channelId, String name) {
+        boolean sevenTvOn = EmoteSupport.providerEnabled(1);
+        boolean bttvOn = EmoteSupport.providerEnabled(0);
+        boolean ffzOn = EmoteSupport.providerEnabled(2);
+        if (!sevenTvOn && !bttvOn && !ffzOn) return null;
+
         if (channelId != null) {
             ChannelState channel = getChannel(channelId, false);
             if (channel != null) {
-                Emote emote = channel.sevenTv.emotes.get(name);
-                if (emote != null) {
-                    return emote;
+                if (sevenTvOn) {
+                    Emote emote = channel.sevenTv.emotes.get(name);
+                    if (emote != null) return emote;
                 }
-                emote = channel.betterTtv.emotes.get(name);
-                if (emote != null) {
-                    return emote;
+                if (bttvOn) {
+                    Emote emote = channel.betterTtv.emotes.get(name);
+                    if (emote != null) return emote;
                 }
-                emote = channel.ffz.emotes.get(name);
-                if (emote != null) {
-                    return emote;
+                if (ffzOn) {
+                    Emote emote = channel.ffz.emotes.get(name);
+                    if (emote != null) return emote;
                 }
             }
         }
-        Emote emote = globalSevenTv.emotes.get(name);
-        if (emote != null) return emote;
-        emote = globalBetterTtv.emotes.get(name);
-        if (emote != null) return emote;
-        return globalFfz.emotes.get(name);
+        if (sevenTvOn) {
+            Emote emote = globalSevenTv.emotes.get(name);
+            if (emote != null) return emote;
+        }
+        if (bttvOn) {
+            Emote emote = globalBetterTtv.emotes.get(name);
+            if (emote != null) return emote;
+        }
+        return ffzOn ? globalFfz.emotes.get(name) : null;
     }
 
     java.util.List<Emote> getAllForChannel(String channelId) {

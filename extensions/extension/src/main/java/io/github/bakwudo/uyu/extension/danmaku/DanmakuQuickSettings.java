@@ -1,5 +1,7 @@
 package io.github.bakwudo.uyu.extension.danmaku;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
@@ -63,11 +65,32 @@ final class DanmakuQuickSettings {
         if (container != null) container.removeOnLayoutChangeListener(relayout);
         container = null;
         if (s == null || !(s.getParent() instanceof ViewGroup parent)) return;
+        s.setClickable(false);
+        s.setOnClickListener(null);
         if (s.isAttachedToWindow()) {
             s.animate().cancel();
-            s.setOnClickListener(null);
-            s.animate().alpha(0f).setDuration(140).withEndAction(() -> {
+            Runnable removeSelf = () -> {
                 if (s.getParent() instanceof ViewGroup p) p.removeView(s);
+            };
+            s.animate().alpha(0f).setDuration(140).setListener(new AnimatorListenerAdapter() {
+                private boolean removed;
+
+                private void cleanup() {
+                    if (removed) return;
+                    removed = true;
+                    s.animate().setListener(null);
+                    removeSelf.run();
+                }
+
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    cleanup();
+                }
+
+                @Override
+                public void onAnimationCancel(Animator animation) {
+                    cleanup();
+                }
             }).start();
         } else {
             parent.removeView(s);

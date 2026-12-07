@@ -5,6 +5,7 @@ import android.app.Application;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.Animatable;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.os.Bundle;
@@ -29,9 +30,11 @@ import android.widget.TextView;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import app.morphe.extension.Utils;
@@ -64,10 +67,23 @@ public final class EmoteAutocomplete {
             new CopyOnWriteArrayList<>();
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final Set<String> PENDING_IMAGE_URLS = ConcurrentHashMap.newKeySet();
     private static volatile boolean imageRefreshPending;
     private static final Runnable COALESCE_REFRESH = () -> {
         imageRefreshPending = false;
-        refreshAll();
+        Set<String> loaded = new HashSet<>();
+        for (String u : PENDING_IMAGE_URLS) {
+            if (PENDING_IMAGE_URLS.remove(u)) loaded.add(u);
+        }
+        if (loaded.isEmpty()) return;
+        for (WeakReference<InputState> reference : STATES) {
+            InputState state = reference.get();
+            if (state == null) {
+                STATES.remove(reference);
+            } else {
+                state.updateLoadedImages(loaded);
+            }
+        }
     };
 
     private EmoteAutocomplete() {}
@@ -211,7 +227,9 @@ public final class EmoteAutocomplete {
     }
 
     static void onImageLoaded(String url) {
-        if (url == null || imageRefreshPending || STATES.isEmpty()) return;
+        if (url == null || STATES.isEmpty()) return;
+        PENDING_IMAGE_URLS.add(url);
+        if (imageRefreshPending) return;
         imageRefreshPending = true;
         MAIN.postDelayed(COALESCE_REFRESH, 80L);
     }
@@ -508,7 +526,7 @@ public final class EmoteAutocomplete {
                     stripWrapper.setBackgroundColor(SettingsUi.surfaceColor(context));
                     stripBorder.setBackgroundColor(SettingsUi.borderColor(context));
                 }
-                stripRow.removeAllViews();
+                clearStripRow();
             }
 
             int chipFill = SettingsUi.alternateBackgroundColor(context);
@@ -521,6 +539,7 @@ public final class EmoteAutocomplete {
             for (Emote emote : suggestions) {
                 if (emote == null || emote.name == null) continue;
                 LinearLayout chip = new LinearLayout(context);
+                chip.setTag(emote);
                 chip.setOrientation(LinearLayout.HORIZONTAL);
                 chip.setGravity(Gravity.CENTER_VERTICAL);
                 chip.setPadding(dp(context, 8f), dp(context, 4f), dp(context, 8f), dp(context, 4f));
@@ -595,7 +614,62 @@ public final class EmoteAutocomplete {
             }
         }
 
+        void updateLoadedImages(Set<String> loadedUrls) {
+            if (loadedUrls == null || loadedUrls.isEmpty()) return;
+            if (popup == null || !popup.isShowing() || stripRow == null) return;
+            EditText input = inputReference.get();
+            if (input == null || !input.isAttachedToWindow()) return;
+            Context context = input.getContext();
+            int imageSize = dp(context, 24f);
+            for (int i = 0, count = stripRow.getChildCount(); i < count; i++) {
+                View child = stripRow.getChildAt(i);
+                if (!(child instanceof LinearLayout chip)) continue;
+                Object tag = chip.getTag();
+                if (!(tag instanceof Emote emote) || emote.url == null || !loadedUrls.contains(emote.url)) {
+                    continue;
+                }
+                Drawable drawable = EmoteSupport.autocompleteDrawable(input.getResources(), emote);
+                if (drawable == null) continue;
+                ImageView existing = chip.getChildCount() > 0 && chip.getChildAt(0) instanceof ImageView iv
+                        ? iv : null;
+                if (existing != null) {
+                    Drawable old = existing.getDrawable();
+                    if (old instanceof Animatable anim) anim.stop();
+                    existing.setImageDrawable(drawable);
+                } else {
+                    ImageView image = new ImageView(context);
+                    image.setImageDrawable(drawable);
+                    image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                    LinearLayout.LayoutParams imageParams =
+                            new LinearLayout.LayoutParams(imageSize, imageSize);
+                    imageParams.rightMargin = dp(context, 5f);
+                    chip.addView(image, 0, imageParams);
+                }
+            }
+        }
+
+        private void clearStripRow() {
+            if (stripRow == null) return;
+            for (int i = 0, count = stripRow.getChildCount(); i < count; i++) {
+                View child = stripRow.getChildAt(i);
+                if (child instanceof ViewGroup group) {
+                    for (int j = 0, gc = group.getChildCount(); j < gc; j++) {
+                        View grand = group.getChildAt(j);
+                        if (grand instanceof ImageView iv) {
+                            Drawable d = iv.getDrawable();
+                            if (d instanceof Animatable anim) {
+                                try { anim.stop(); } catch (Throwable ignored) {}
+                            }
+                            iv.setImageDrawable(null);
+                        }
+                    }
+                }
+            }
+            stripRow.removeAllViews();
+        }
+
         private void hidePopup() {
+            clearStripRow();
             try {
                 if (popup != null && popup.isShowing()) popup.dismiss();
             } catch (Throwable ignored) {}

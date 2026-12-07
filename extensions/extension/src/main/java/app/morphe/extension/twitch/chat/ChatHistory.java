@@ -129,8 +129,11 @@ public final class ChatHistory {
             };
     private static int total;
     private static volatile String currentChannel;
+    private static volatile boolean explicitChannel;
     private static volatile boolean dataHookAlive;
 
+    private static final int TAG_ROW_BINDER = 0x4b495a01;
+    private static final int TAG_NAME_TAP = 0x4b495a02;
     private static final Set<View> LISTS = Collections.newSetFromMap(new WeakHashMap<>());
     private static final Map<TextView, Integer> LAST_TEXT = new WeakHashMap<>();
     private static boolean broken;
@@ -172,10 +175,22 @@ public final class ChatHistory {
         }
     }
 
+    public static void onChannelChanged(String channelId) {
+        if (channelId == null || channelId.isEmpty()) {
+            explicitChannel = false;
+            currentChannel = null;
+        } else {
+            explicitChannel = true;
+            currentChannel = channelId;
+        }
+    }
+
     public static void onMessages(String channelId, List<?> messages, boolean fromHistory) {
         if (!ENABLED || messages == null || messages.isEmpty() || !on()) return;
         try {
-            if (channelId != null) currentChannel = channelId;
+            if (channelId != null && (!explicitChannel || currentChannel == null)) {
+                currentChannel = channelId;
+            }
             int size = messages.size();
             int startIdx = 0;
             if (!fromHistory && ChatFlow.level() >= ChatFlow.FLOOD && size > MAX_FLOOD_BATCH_RECORD) {
@@ -266,14 +281,18 @@ public final class ChatHistory {
     public static void attach(View list) {
         if (!ENABLED || broken || !(list instanceof ViewGroup group)) return;
         try {
+            if (group.getTag(TAG_ROW_BINDER) instanceof RowBinder) return;
             if (!LISTS.add(list)) return;
             lastContext = new WeakReference<>(list.getContext());
             for (int i = 0; i < group.getChildCount(); i++) {
                 bindRowView(group.getChildAt(i));
             }
             ViewGroup.OnHierarchyChangeListener prev = currentHierarchyListener(group);
+            if (hierarchyReflectFailed) return;
             if (!(prev instanceof RowBinder)) {
-                group.setOnHierarchyChangeListener(new RowBinder(hierarchyReflectFailed ? null : prev));
+                RowBinder binder = new RowBinder(prev);
+                group.setTag(TAG_ROW_BINDER, binder);
+                group.setOnHierarchyChangeListener(binder);
             }
         } catch (Throwable t) {
             fail("attach failed", t);
@@ -437,10 +456,17 @@ public final class ChatHistory {
     }
 
     private static void install(TextView tv) {
+        if (tv.getTag(TAG_NAME_TAP) instanceof NameTap) return;
         View.OnTouchListener cur = currentTouchListener(tv);
-        if (cur instanceof NameTap) return;
+        if (reflectFailed) return;
+        if (cur instanceof NameTap) {
+            tv.setTag(TAG_NAME_TAP, cur);
+            return;
+        }
         if (slop < 0) slop = ViewConfiguration.get(tv.getContext()).getScaledTouchSlop();
-        tv.setOnTouchListener(new NameTap(reflectFailed ? null : cur));
+        NameTap tap = new NameTap(cur);
+        tv.setTag(TAG_NAME_TAP, tap);
+        tv.setOnTouchListener(tap);
     }
 
     private static final class NameTap implements View.OnTouchListener {
@@ -487,7 +513,12 @@ public final class ChatHistory {
                     }
                     MotionEvent cancel = MotionEvent.obtain(e);
                     cancel.setAction(MotionEvent.ACTION_CANCEL);
-                    try { tv.onTouchEvent(cancel); } finally { cancel.recycle(); }
+                    try {
+                        if (prev != null) prev.onTouch(tv, cancel);
+                        tv.onTouchEvent(cancel);
+                    } finally {
+                        cancel.recycle();
+                    }
                     Activity a = findActivity(tv.getContext());
                     if (a != null) tv.post(() -> showHistory(a, h, tv));
                     return true;

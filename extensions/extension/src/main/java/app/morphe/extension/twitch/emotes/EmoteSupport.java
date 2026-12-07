@@ -97,11 +97,7 @@ public final class EmoteSupport {
                     try {
                         TextView textView = (TextView) view;
                         stopAnimations(textView.getText());
-                        BoundMessage message;
-                        synchronized (LOCK) {
-                            message = BOUND_MESSAGES.get(textView);
-                        }
-                        if (isScreenGone(view) || message == null || message.pendingImages.isEmpty()) {
+                        if (isScreenGone(view)) {
                             forget(textView);
                             return;
                         }
@@ -443,7 +439,9 @@ public final class EmoteSupport {
             BOUND_MESSAGES.put(textView, message);
         }
         textView.addOnAttachStateChangeListener(VIEW_LIFECYCLE);
-        CATALOG.ensureLoaded(textView.getContext(), channelId);
+        if (Settings.EMOTES_THIRD_PARTY.get()) {
+            CATALOG.ensureLoaded(textView.getContext(), channelId);
+        }
         render(textView, message);
     }
 
@@ -723,7 +721,9 @@ public final class EmoteSupport {
             }
 
             String token = original.subSequence(start, end).toString();
-            Emote emote = CATALOG.find(message.channelId, token);
+            Emote emote = Settings.EMOTES_THIRD_PARTY.get()
+                    ? CATALOG.find(message.channelId, token)
+                    : null;
             if (emote == null) {
                 continue;
             }

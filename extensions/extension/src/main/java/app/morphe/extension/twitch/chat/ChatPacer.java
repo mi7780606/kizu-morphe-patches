@@ -37,7 +37,7 @@ public final class ChatPacer {
     private ChatPacer() {}
 
     private static final class Item {
-        final Object obj; final long due;
+        final Object obj; long due;
         Item(Object obj, long due) { this.obj = obj; this.due = due; }
     }
 
@@ -89,9 +89,12 @@ public final class ChatPacer {
             }
 
             applyLevel(s, level, now);
-            // 入室直後の過去ログ一括読み込み（激流ではない通常時）のみ即時スルー
-            if (list.size() >= HISTORY_BATCH && level < ChatFlow.FLOOD && !s.overload) {
-                flush(s);
+            // 入室直後の過去ログ一括読み込みは激流・過負荷時も含めて即時スルーし、古いキューを破棄する
+            if (list.size() >= HISTORY_BATCH) {
+                MAIN.removeCallbacks(s.tick);
+                s.scheduled = false;
+                s.queue.clear();
+                s.lastDue = 0;
                 return false;
             }
             if (level == ChatFlow.NORMAL && !s.overload) learnGap(s, now);
@@ -104,13 +107,13 @@ public final class ChatPacer {
                 enqueueChunk(s, list, now);
                 if (s.queue.size() > OVERLOAD_QUEUE) {
                     enterOverload(s, now);
-                    trimQueueToLatest(s, FLOOD_MAX_BATCH);
+                    trimQueueToLatest(s, FLOOD_MAX_BATCH, now);
                 }
             } else {
                 enqueue(s, list, now);
                 if (s.queue.size() > OVERLOAD_QUEUE) {
                     enterOverload(s, now);
-                    trimQueueToLatest(s, FLOOD_MAX_BATCH);
+                    trimQueueToLatest(s, FLOOD_MAX_BATCH, now);
                 }
             }
             ensureTick(s, now);
@@ -147,13 +150,25 @@ public final class ChatPacer {
         for (int i = start; i < size; i++) {
             s.queue.addLast(new Item(list.get(i), due));
         }
-        trimQueueToLatest(s, FLOOD_MAX_BATCH);
-        s.lastDue = due;
+        trimQueueToLatest(s, FLOOD_MAX_BATCH, now);
+        s.lastDue = Math.max(now, due);
     }
 
-    private static void trimQueueToLatest(State s, int maxItems) {
+    private static void trimQueueToLatest(State s, int maxItems, long now) {
+        boolean trimmed = false;
         while (s.queue.size() > maxItems) {
             s.queue.pollFirst();
+            trimmed = true;
+        }
+        if (trimmed && !s.queue.isEmpty()) {
+            for (Item it : s.queue) {
+                if (it.due > now) it.due = now;
+            }
+            s.lastDue = now;
+            if (s.scheduled && s.scheduledAt > now) {
+                MAIN.removeCallbacks(s.tick);
+                s.scheduled = false;
+            }
         }
     }
 
@@ -192,7 +207,7 @@ public final class ChatPacer {
             if (now - s.scheduledAt > LATE_MS) {
                 if (++s.lateCount >= LATE_LIMIT) {
                     enterOverload(s, now);
-                    trimQueueToLatest(s, FLOOD_MAX_BATCH);
+                    trimQueueToLatest(s, FLOOD_MAX_BATCH, now);
                 }
             } else if (s.lateCount > 0) {
                 s.lateCount--;

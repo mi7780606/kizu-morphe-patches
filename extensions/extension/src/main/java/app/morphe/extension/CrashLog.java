@@ -26,6 +26,7 @@ public final class CrashLog {
     private static final String FILE = "kizu_crash_log.txt";
     private static final int MAX_BYTES = 64 * 1024;
 
+    private static final Object IO_LOCK = new Object();
     private static volatile boolean installed;
     private static volatile File file;
 
@@ -62,12 +63,32 @@ public final class CrashLog {
         pw.println();
         pw.flush();
 
-        // 新しい記録を先頭に。古いものは上限を超えた分を捨てる
-        String old = read();
-        String all = sw + old;
-        if (all.length() > MAX_BYTES) all = all.substring(0, MAX_BYTES);
-        try (FileOutputStream out = new FileOutputStream(f, false)) {
-            out.write(all.getBytes(StandardCharsets.UTF_8));
+        // 新しい記録を先頭に。古いものは UTF-8 バイト上限を超えた分を捨てる
+        synchronized (IO_LOCK) {
+            String old = readUnlocked(f);
+            byte[] allBytes = (sw + old).getBytes(StandardCharsets.UTF_8);
+            int writeLen = Math.min(allBytes.length, MAX_BYTES);
+            if (writeLen < allBytes.length) {
+                while (writeLen > 0 && (allBytes[writeLen] & 0xC0) == 0x80) {
+                    writeLen--;
+                }
+            }
+            File tmp = new File(f.getParentFile(), FILE + ".tmp");
+            try (FileOutputStream out = new FileOutputStream(tmp, false)) {
+                out.write(allBytes, 0, writeLen);
+                out.getFD().sync();
+            }
+            if (!tmp.renameTo(f)) {
+                //noinspection ResultOfMethodCallIgnored
+                f.delete();
+                if (!tmp.renameTo(f)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();
+                    try (FileOutputStream out = new FileOutputStream(f, false)) {
+                        out.write(allBytes, 0, writeLen);
+                    }
+                }
+            }
         }
         Log.e(TAG, "crash saved");
     }
@@ -75,7 +96,14 @@ public final class CrashLog {
     /** 保存されている記録（新しい順）。無ければ空文字 */
     public static String read() {
         File f = file;
-        if (f == null || !f.exists()) return "";
+        if (f == null) return "";
+        synchronized (IO_LOCK) {
+            return readUnlocked(f);
+        }
+    }
+
+    private static String readUnlocked(File f) {
+        if (!f.exists()) return "";
         try (FileInputStream in = new FileInputStream(f)) {
             byte[] buf = new byte[(int) Math.min(f.length(), MAX_BYTES)];
             int n = 0, r;
@@ -88,8 +116,11 @@ public final class CrashLog {
 
     public static void clear() {
         File f = file;
-        if (f != null) //noinspection ResultOfMethodCallIgnored
+        if (f == null) return;
+        synchronized (IO_LOCK) {
+            //noinspection ResultOfMethodCallIgnored
             f.delete();
+        }
     }
 
     /** 設定画面から使う。install 前でも読めるようにする */

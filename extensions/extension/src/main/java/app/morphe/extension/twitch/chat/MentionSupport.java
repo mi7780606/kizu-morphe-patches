@@ -17,11 +17,14 @@ import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
+import app.morphe.extension.KizuRuntime;
 import io.github.bakwudo.uyu.extension.settings.Settings;
 
 /**
@@ -34,12 +37,17 @@ public final class MentionSupport {
      * Stores ONLY the primitive identity hash of a mentioning message (never the model object itself!),
      * breaking the WeakHashMap value->ClickableSpan->ChatPresenter->RecyclerView->TextView leak cycle.
      */
+    private static final int MAX_SOUND_PLAYED_IDS = 256;
     private static final Map<TextView, Integer> MENTION_IDS =
             Collections.synchronizedMap(new WeakHashMap<>());
-    private static final Map<TextView, Integer> SOUND_PLAYED_IDS =
-            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Integer, Boolean> SOUND_PLAYED_IDS =
+            new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Integer, Boolean> eldest) {
+                    return size() > MAX_SOUND_PLAYED_IDS;
+                }
+            };
     private static volatile long lastSoundAtMs = Long.MIN_VALUE;
-    private static ToneGenerator toneGenerator;
 
     private static final Field[] EMPTY_PATH = new Field[0];
     private static final Field NO_BOOLEAN_FIELD;
@@ -125,7 +133,6 @@ public final class MentionSupport {
                 MENTION_IDS.put(textView, System.identityHashCode(messageModel));
             } else {
                 MENTION_IDS.remove(textView);
-                SOUND_PLAYED_IDS.remove(textView);
             }
         }
     }
@@ -134,7 +141,6 @@ public final class MentionSupport {
         if (textView == null) return;
         synchronized (LOCK) {
             MENTION_IDS.remove(textView);
-            SOUND_PLAYED_IDS.remove(textView);
         }
     }
 
@@ -207,8 +213,8 @@ public final class MentionSupport {
         long now = SystemClock.uptimeMillis();
         int cooldown = Settings.CHAT_MENTION_SOUND_COOLDOWN_MS.get();
         synchronized (LOCK) {
-            if (mentionId.equals(SOUND_PLAYED_IDS.get(textView))) return;
-            SOUND_PLAYED_IDS.put(textView, mentionId);
+            if (SOUND_PLAYED_IDS.containsKey(mentionId)) return;
+            SOUND_PLAYED_IDS.put(mentionId, Boolean.TRUE);
             if (lastSoundAtMs != Long.MIN_VALUE && now - lastSoundAtMs < cooldown) {
                 return;
             }
@@ -216,14 +222,22 @@ public final class MentionSupport {
         }
 
         try {
-            ToneGenerator generator;
-            synchronized (LOCK) {
-                if (toneGenerator == null) {
-                    toneGenerator = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 75);
+            KizuRuntime.ioExecutor().execute(() -> {
+                ToneGenerator generator = null;
+                try {
+                    generator = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 75);
+                    generator.startTone(ToneGenerator.TONE_PROP_BEEP2, 140);
+                    final ToneGenerator toRelease = generator;
+                    generator = null;
+                    KizuRuntime.scheduler().schedule(() -> {
+                        try { toRelease.release(); } catch (Throwable ignored) {}
+                    }, 220L, TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {
+                    if (generator != null) {
+                        try { generator.release(); } catch (Throwable ignored2) {}
+                    }
                 }
-                generator = toneGenerator;
-            }
-            generator.startTone(ToneGenerator.TONE_PROP_BEEP2, 140);
+            });
         } catch (Throwable ignored) {}
     }
 
@@ -356,6 +370,7 @@ public final class MentionSupport {
             }
 
             for (Field field : fields) {
+                boolean pushed = false;
                 try {
                     if (Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive()) {
                         continue;
@@ -370,6 +385,7 @@ public final class MentionSupport {
                     if (value == null) continue;
 
                     path.add(field);
+                    pushed = true;
                     if (safeString(value).startsWith(LIVE_MESSAGE_PREFIX)) {
                         return value;
                     }
@@ -377,7 +393,7 @@ public final class MentionSupport {
                     if (nested != null) return nested;
                     path.remove(path.size() - 1);
                 } catch (Throwable ignored) {
-                    if (!path.isEmpty()) path.remove(path.size() - 1);
+                    if (pushed && !path.isEmpty()) path.remove(path.size() - 1);
                 }
             }
         }

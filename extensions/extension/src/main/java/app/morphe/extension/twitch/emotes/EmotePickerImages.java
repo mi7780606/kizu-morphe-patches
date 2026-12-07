@@ -41,8 +41,7 @@ public final class EmotePickerImages implements View.OnAttachStateChangeListener
         if (android.os.Build.VERSION.SDK_INT < 28 || Looper.myLooper() != Looper.getMainLooper() || view == null) {
             return false;
         }
-        if (url == null || !(EmoteProviders.imageUrl(url)
-                || url.startsWith("https://static-cdn.jtvnw.net/emoticons/v2/"))) return false;
+        if (!INSTANCE.active || url == null || !EmoteProviders.imageUrl(url)) return false;
         if (!url.equals(INSTANCE.rows.get(view))) INSTANCE.release(view);
         INSTANCE.rows.put(view, url);
         view.removeOnAttachStateChangeListener(INSTANCE);

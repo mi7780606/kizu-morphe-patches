@@ -36,6 +36,21 @@ public final class EmoteImages {
     private static final ConcurrentHashMap<String, Long> failedAt = new ConcurrentHashMap<>();
     private static final ThreadPoolExecutor executor;
 
+    private static final class KeyedTask implements Runnable {
+        final String key;
+        final String url;
+
+        KeyedTask(String key, String url) {
+            this.key = key;
+            this.url = url;
+        }
+
+        @Override
+        public void run() {
+            load(key, url);
+        }
+    }
+
     static {
         executor = new ThreadPoolExecutor(
                 2, 2, 30L, TimeUnit.SECONDS,
@@ -49,7 +64,21 @@ public final class EmoteImages {
                     t.setDaemon(true);
                     return t;
                 },
-                new ThreadPoolExecutor.DiscardOldestPolicy());
+                (r, e) -> {
+                    if (!e.isShutdown()) {
+                        Runnable dropped = e.getQueue().poll();
+                        if (dropped instanceof KeyedTask kt) {
+                            loading.remove(kt.key);
+                        }
+                        if (!e.getQueue().offer(r)) {
+                            if (r instanceof KeyedTask kt) {
+                                loading.remove(kt.key);
+                            }
+                        }
+                    } else if (r instanceof KeyedTask kt) {
+                        loading.remove(kt.key);
+                    }
+                });
         executor.allowCoreThreadTimeOut(true);
     }
 
@@ -82,7 +111,11 @@ public final class EmoteImages {
 
         String scale = tier == 0 ? "1.0" : tier == 1 ? "2.0" : "3.0";
         String url = String.format(URL_FORMAT, emote.id, scale);
-        executor.execute(() -> load(key, url));
+        try {
+            executor.execute(new KeyedTask(key, url));
+        } catch (Throwable t) {
+            loading.remove(key);
+        }
         return null;
     }
 
@@ -98,27 +131,30 @@ public final class EmoteImages {
         Bitmap bitmap = null;
         HttpURLConnection connection = null;
         try {
-            connection = (HttpURLConnection) new URL(url).openConnection();
-            connection.setConnectTimeout(10_000);
-            connection.setReadTimeout(10_000);
-            if (connection.getResponseCode() == HttpURLConnection.HTTP_OK) {
-                try (InputStream in = connection.getInputStream()) {
-                    bitmap = BitmapFactory.decodeStream(in);
+            try {
+                connection = (HttpURLConnection) new URL(url).openConnection();
+                connection.setConnectTimeout(10_000);
+                connection.setReadTimeout(10_000);
+                if (connection.getResponseCode() == HttpURLConnection.HTTP_OK) {
+                    try (InputStream in = connection.getInputStream()) {
+                        bitmap = BitmapFactory.decodeStream(in);
+                    }
                 }
+            } catch (Throwable ex) {
+                Utils.logError("Failed to load emote " + url, ex);
+            } finally {
+                if (connection != null) connection.disconnect();
             }
-        } catch (Exception ex) {
-            Utils.logError("Failed to load emote " + url, ex);
-        } finally {
-            if (connection != null) connection.disconnect();
-        }
 
-        if (bitmap != null) {
-            cache.put(key, bitmap);
-            failedAt.remove(key);
-        } else {
-            if (failedAt.size() >= MAX_FAILED_CACHE) failedAt.clear();
-            failedAt.put(key, SystemClock.elapsedRealtime());
+            if (bitmap != null) {
+                cache.put(key, bitmap);
+                failedAt.remove(key);
+            } else {
+                if (failedAt.size() >= MAX_FAILED_CACHE) failedAt.clear();
+                failedAt.put(key, SystemClock.elapsedRealtime());
+            }
+        } finally {
+            loading.remove(key);
         }
-        loading.remove(key);
     }
 }

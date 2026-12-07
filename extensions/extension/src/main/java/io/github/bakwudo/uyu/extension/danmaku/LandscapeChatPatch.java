@@ -28,9 +28,26 @@ public final class LandscapeChatPatch {
     private static final String CHAT_HIDDEN = "Hidden";
     private static final String ONE_CHAT_INTRODUCED_KEY = "pref_onechat_education_dialog_shown";
 
+    private static final class OriginalState {
+        final int width;
+        final boolean hasWeight;
+        final float weight;
+        final float alpha;
+        boolean sizeApplied;
+        int appliedWidth;
+        boolean opacityApplied;
+        float appliedAlpha;
+
+        OriginalState(int width, boolean hasWeight, float weight, float alpha) {
+            this.width = width;
+            this.hasWeight = hasWeight;
+            this.weight = weight;
+            this.alpha = alpha;
+        }
+    }
+
     private static final Object STATE_LOCK = new Object();
-    private static final WeakHashMap<View, Integer> ORIGINAL_WIDTHS = new WeakHashMap<>();
-    private static final WeakHashMap<View, Float> ORIGINAL_ALPHAS = new WeakHashMap<>();
+    private static final WeakHashMap<View, OriginalState> ORIGINAL_STATES = new WeakHashMap<>();
     private static final Set<View> BOUND_PANELS = Collections.newSetFromMap(new WeakHashMap<>());
     private static final String[] CHAT_PANEL_IDS = {"chat_wrapper", "one_chat_overlay_container"};
 
@@ -118,22 +135,30 @@ public final class LandscapeChatPatch {
 
     private static boolean isLandscapeSidePanel(View root, View chat) {
         if (chat == null || !chat.isShown() || root.getWidth() <= 0 || root.getHeight() <= 0) return false;
+        synchronized (STATE_LOCK) {
+            if (ORIGINAL_STATES.containsKey(chat)) return true;
+        }
         Rect rect = new Rect();
         if (!chat.getGlobalVisibleRect(rect)) return false;
         int rootWidth = root.getWidth();
         int rootHeight = root.getHeight();
-        return rect.width() >= rootWidth * 0.12f
+        return rect.width() >= rootWidth * 0.05f
                 && rect.width() <= rootWidth * 0.80f
                 && rect.height() >= rootHeight * 0.35f
                 && rect.right >= rootWidth * 0.80f;
     }
 
     private static void applyToChatView(View root, View chat, boolean sizeOn, boolean opacityOn) {
+        OriginalState state;
         synchronized (STATE_LOCK) {
-            if (!ORIGINAL_WIDTHS.containsKey(chat)) {
+            state = ORIGINAL_STATES.get(chat);
+            if (state == null) {
                 ViewGroup.LayoutParams lp = chat.getLayoutParams();
-                if (lp != null) ORIGINAL_WIDTHS.put(chat, lp.width);
-                ORIGINAL_ALPHAS.put(chat, chat.getAlpha());
+                int origWidth = lp != null ? lp.width : ViewGroup.LayoutParams.WRAP_CONTENT;
+                boolean hasWeight = lp instanceof android.widget.LinearLayout.LayoutParams;
+                float origWeight = hasWeight ? ((android.widget.LinearLayout.LayoutParams) lp).weight : 0f;
+                state = new OriginalState(origWidth, hasWeight, origWeight, chat.getAlpha());
+                ORIGINAL_STATES.put(chat, state);
             }
         }
         if (sizeOn) {
@@ -148,31 +173,59 @@ public final class LandscapeChatPatch {
                     }
                     chat.setLayoutParams(lp);
                 }
+                state.sizeApplied = true;
+                state.appliedWidth = targetWidth;
             }
+        } else if (state.sizeApplied) {
+            restoreSize(chat, state);
         }
         if (opacityOn) {
             float alpha = Math.max(0f, Math.min(1f, Settings.LANDSCAPE_CHAT_OPACITY.get() / 100f));
             if (chat.getAlpha() != alpha) chat.setAlpha(alpha);
+            state.opacityApplied = true;
+            state.appliedAlpha = alpha;
+        } else if (state.opacityApplied) {
+            restoreOpacity(chat, state);
         }
+        if (!state.sizeApplied && !state.opacityApplied) {
+            synchronized (STATE_LOCK) {
+                ORIGINAL_STATES.remove(chat);
+            }
+        }
+    }
+
+    private static void restoreSize(View chat, OriginalState state) {
+        ViewGroup.LayoutParams lp = chat.getLayoutParams();
+        if (lp != null && lp.width == state.appliedWidth) {
+            lp.width = state.width;
+            if (state.hasWeight && lp instanceof android.widget.LinearLayout.LayoutParams llp) {
+                llp.weight = state.weight;
+            }
+            chat.setLayoutParams(lp);
+        }
+        state.sizeApplied = false;
+    }
+
+    private static void restoreOpacity(View chat, OriginalState state) {
+        if (Math.abs(chat.getAlpha() - state.appliedAlpha) < 0.01f) {
+            chat.setAlpha(state.alpha);
+        }
+        state.opacityApplied = false;
     }
 
     private static void restoreLandscapeControls() {
         synchronized (STATE_LOCK) {
-            if (ORIGINAL_WIDTHS.isEmpty()) return;
-            for (View chat : ORIGINAL_WIDTHS.keySet()) {
+            if (ORIGINAL_STATES.isEmpty()) return;
+            for (java.util.Map.Entry<View, OriginalState> entry : ORIGINAL_STATES.entrySet()) {
+                View chat = entry.getKey();
+                OriginalState state = entry.getValue();
+                if (chat == null || state == null) continue;
                 try {
-                    Integer width = ORIGINAL_WIDTHS.get(chat);
-                    ViewGroup.LayoutParams lp = chat.getLayoutParams();
-                    if (width != null && lp != null) {
-                        lp.width = width;
-                        chat.setLayoutParams(lp);
-                    }
-                    Float alpha = ORIGINAL_ALPHAS.get(chat);
-                    if (alpha != null) chat.setAlpha(alpha);
+                    if (state.sizeApplied) restoreSize(chat, state);
+                    if (state.opacityApplied) restoreOpacity(chat, state);
                 } catch (Throwable ignored) {}
             }
-            ORIGINAL_WIDTHS.clear();
-            ORIGINAL_ALPHAS.clear();
+            ORIGINAL_STATES.clear();
         }
     }
 
