@@ -6,8 +6,10 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
+import android.net.Uri;
 import android.text.Editable;
 import android.text.Layout;
 import android.text.SpannableStringBuilder;
@@ -36,6 +38,7 @@ import java.lang.reflect.Field;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
@@ -92,6 +95,7 @@ public final class ChatHistory {
     private static final class User {
         String login;
         String display;
+        String userId;
         final ArrayDeque<Entry> entries = new ArrayDeque<>();
     }
 
@@ -212,7 +216,14 @@ public final class ChatHistory {
                 long time = ts != null && ts > 0 ? ts : now;
                 if (time < 100_000_000_000L) time *= 1000;
                 if (time > now + 60_000) time = now;
-                rows.add(new Object[]{ChatMessages.messageId(m), login, ChatMessages.displayName(ui), body, time});
+                rows.add(new Object[]{
+                        ChatMessages.messageId(m),
+                        login,
+                        ChatMessages.displayName(ui),
+                        ChatMessages.userId(ui),
+                        body,
+                        time
+                });
             }
             if (rows.isEmpty()) return;
             dataHookAlive = true;
@@ -220,7 +231,7 @@ public final class ChatHistory {
                 for (Object[] r : rows) {
                     String id = (String) r[0];
                     if (id != null && SEEN_IDS.put(id, Boolean.TRUE) != null) continue;
-                    add((String) r[1], (String) r[2], (String) r[3], (Long) r[4], channelId);
+                    add((String) r[1], (String) r[2], (String) r[3], (String) r[4], (Long) r[5], channelId);
                 }
             }
         } catch (Throwable t) {
@@ -251,11 +262,14 @@ public final class ChatHistory {
         return out.length() > MAX_TEXT ? out.substring(0, MAX_TEXT) + "…" : out;
     }
 
-    private static void add(String login, String display, String body, long time, String channel) {
+    private static void add(String login, String display, String userId, String body, long time, String channel) {
         String key = login.toLowerCase(Locale.ROOT);
         User u = USERS.get(key);
         if (u == null) { u = new User(); USERS.put(key, u); }
         u.login = key;
+        if (userId != null && !userId.isEmpty()) {
+            u.userId = userId;
+        }
         if (display != null && !display.isEmpty()) {
             if (u.display != null && !u.display.equalsIgnoreCase(display)) {
                 BY_DISPLAY.remove(u.display.toLowerCase(Locale.ROOT));
@@ -288,9 +302,8 @@ public final class ChatHistory {
                 bindRowView(group.getChildAt(i));
             }
             ViewGroup.OnHierarchyChangeListener prev = currentHierarchyListener(group);
-            if (hierarchyReflectFailed) return;
             if (!(prev instanceof RowBinder)) {
-                RowBinder binder = new RowBinder(prev);
+                RowBinder binder = new RowBinder(hierarchyReflectFailed ? null : prev);
                 group.setTag(TAG_ROW_BINDER, binder);
                 group.setOnHierarchyChangeListener(binder);
             }
@@ -377,7 +390,7 @@ public final class ChatHistory {
                 if (last != null && last.text.equals(p.body)
                         && System.currentTimeMillis() - last.time < 60_000) return;
             }
-            add(p.login, p.display, p.body, System.currentTimeMillis(), currentChannel);
+            add(p.login, p.display, null, p.body, System.currentTimeMillis(), currentChannel);
         }
     }
 
@@ -455,16 +468,24 @@ public final class ChatHistory {
         }
     }
 
+    public static void bindTextView(TextView tv) {
+        if (!ENABLED || broken || tv == null || !on()) return;
+        try {
+            install(tv);
+        } catch (Throwable t) {
+            fail("bindTextView failed", t);
+        }
+    }
+
     private static void install(TextView tv) {
         if (tv.getTag(TAG_NAME_TAP) instanceof NameTap) return;
         View.OnTouchListener cur = currentTouchListener(tv);
-        if (reflectFailed) return;
         if (cur instanceof NameTap) {
             tv.setTag(TAG_NAME_TAP, cur);
             return;
         }
         if (slop < 0) slop = ViewConfiguration.get(tv.getContext()).getScaledTouchSlop();
-        NameTap tap = new NameTap(cur);
+        NameTap tap = new NameTap(reflectFailed ? null : cur);
         tv.setTag(TAG_NAME_TAP, tap);
         tv.setOnTouchListener(tap);
     }
@@ -555,6 +576,7 @@ public final class ChatHistory {
     private static final class Snapshot {
         String login;
         String display;
+        String userId;
         final ArrayList<Entry> entries = new ArrayList<>();
     }
 
@@ -569,6 +591,7 @@ public final class ChatHistory {
             if (u != null) {
                 s.login = u.login;
                 s.display = u.display;
+                s.userId = u.userId;
                 Iterator<Entry> it = u.entries.descendingIterator();
                 while (it.hasNext()) s.entries.add(it.next());
             }
@@ -622,6 +645,31 @@ public final class ChatHistory {
             }
             header.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1f));
 
+            String dokorisuQuery = (snap.userId != null && !snap.userId.isEmpty())
+                    ? snap.userId
+                    : (snap.login != null && !snap.login.isEmpty() ? snap.login : h.p.login);
+            if (dokorisuQuery != null && !dokorisuQuery.isEmpty()) {
+                TextView dokorisuBtn = TwitchUi.createSecondaryButton(a, "どこリス");
+                dokorisuBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                dokorisuBtn.setPadding(TwitchUi.dp(a, 10f), TwitchUi.dp(a, 6f),
+                        TwitchUi.dp(a, 10f), TwitchUi.dp(a, 6f));
+                dokorisuBtn.setOnClickListener(v -> {
+                    int year = Calendar.getInstance().get(Calendar.YEAR);
+                    String url = "https://dokorisu.2saku.tech/users/stats?platform=twitch&year="
+                            + year + "&q=" + Uri.encode(dokorisuQuery);
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        a.startActivity(intent);
+                    } catch (Throwable t) {
+                        Log.e(TAG, "dokorisu open failed", t);
+                        Toast.makeText(a, "どこリスを開けませんでした", Toast.LENGTH_SHORT).show();
+                    }
+                });
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(-2, -2);
+                dlp.rightMargin = TwitchUi.dp(a, 6f);
+                header.addView(dokorisuBtn, dlp);
+            }
             if (h.span != null) {
                 TextView profileBtn = TwitchUi.createPrimaryButton(a, "プロフィール");
                 profileBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);

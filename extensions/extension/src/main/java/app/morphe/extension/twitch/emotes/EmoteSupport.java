@@ -401,6 +401,9 @@ public final class EmoteSupport {
             EmoteAutocomplete.attachFromChatRow(textView);
         } catch (Throwable ignored) {}
         try {
+            app.morphe.extension.twitch.chat.ChatHistory.bindTextView(textView);
+        } catch (Throwable ignored) {}
+        try {
             bindInternal(messageModel, textView, sourceChannelId);
         } catch (Throwable ignored) {
             forget(textView);
