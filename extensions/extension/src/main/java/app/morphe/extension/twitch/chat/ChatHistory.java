@@ -18,6 +18,8 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.style.ClickableSpan;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.ReplacementSpan;
+import android.text.style.URLSpan;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -75,7 +77,7 @@ public final class ChatHistory {
     private static final long TAP_TIMEOUT_MS = 400;
 
     private static final Pattern TIME_PREFIX = Pattern.compile(
-            "^(?:午前|午後)?\\s*\\d{1,2}:\\d{2}(?::\\d{2})?\\s*(?:AM|PM|am|pm)?\\s*");
+            "^(?:\\[\\s*)?(?:午前|午後)?\\s*\\d{1,2}:\\d{2}(?::\\d{2})?\\s*(?:AM|PM|am|pm)?(?:\\s*\\])?\\s*");
     private static final Pattern NAME_WITH_LOGIN =
             Pattern.compile("^(.+?)\\s*[(（]([A-Za-z0-9_]{1,25})[)）]$");
     private static final Pattern PLAIN_NAME = Pattern.compile("^[^\\s:：]{1,25}$");
@@ -367,9 +369,26 @@ public final class ChatHistory {
         return t != null && (TextUtils.indexOf(t, ':') > 0 || TextUtils.indexOf(t, '：') > 0);
     }
 
+    private static boolean isUsernameSpan(ClickableSpan span) {
+        if (span == null) return false;
+        String name = span.getClass().getSimpleName();
+        return "ClickableUsernameSpan".equals(name) || name.contains("Username");
+    }
+
+    private static boolean hasUsernameSpan(CharSequence t) {
+        if (!(t instanceof Spanned spanned) || t.length() == 0) return false;
+        for (ClickableSpan span : spanned.getSpans(0, spanned.length(), ClickableSpan.class)) {
+            if (isUsernameSpan(span)) return true;
+        }
+        return false;
+    }
+
     private static TextView rowText(View v, int depth) {
         if (v == null || v.getVisibility() != View.VISIBLE) return null;
-        if (v instanceof TextView tv) return hasColon(tv.getText()) ? tv : null;
+        if (v instanceof TextView tv) {
+            CharSequence t = tv.getText();
+            return (hasColon(t) || hasUsernameSpan(t)) ? tv : null;
+        }
         if (v instanceof ViewGroup g && depth < 4) {
             for (int i = 0; i < g.getChildCount(); i++) {
                 TextView tv = rowText(g.getChildAt(i), depth + 1);
@@ -381,7 +400,7 @@ public final class ChatHistory {
 
     private static void recordFromView(CharSequence cs) {
         if (cs == null || cs.length() == 0 || cs.length() > 2000) return;
-        Parsed p = parse(cs.toString());
+        Parsed p = parse(cs, 0);
         if (p == null || p.body.isEmpty()) return;
         synchronized (LOCK) {
             User u = USERS.get(p.login);
@@ -398,52 +417,126 @@ public final class ChatHistory {
         return Character.isWhitespace(c) || c == '\u00A0' || c == '\u3000';
     }
 
-    private static int skip(String s, int i) {
-        while (i < s.length()) {
+    private static boolean isIgnoredChar(char c) {
+        return c == '\uFFFC'
+                || c == '\u200B' || c == '\u200C' || c == '\u200D'
+                || c == '\u200E' || c == '\u200F' || c == '\uFEFF'
+                || (c >= '\u202A' && c <= '\u202E')
+                || (c >= '\u2066' && c <= '\u2069');
+    }
+
+    private static int skip(CharSequence s, int i, ReplacementSpan[] badges, Spanned spanned) {
+        int len = s.length();
+        while (i < len) {
+            if (badges != null && spanned != null) {
+                int jumped = -1;
+                for (ReplacementSpan rs : badges) {
+                    int rsStart = spanned.getSpanStart(rs);
+                    int rsEnd = spanned.getSpanEnd(rs);
+                    if (i >= rsStart && i < rsEnd) {
+                        jumped = Math.max(jumped, rsEnd);
+                    }
+                }
+                if (jumped > i) {
+                    i = jumped;
+                    continue;
+                }
+            }
             char c = s.charAt(i);
-            if (c == '\uFFFC' || c == '\u200B' || isSpace(c)) i++;
+            if (isIgnoredChar(c) || isSpace(c)) i++;
             else break;
         }
         return i;
     }
 
     private static String clean(String s) {
-        s = s.replace("\uFFFC", "").replace("\u200B", "");
-        int a = 0, b = s.length();
-        while (a < b && isSpace(s.charAt(a))) a++;
-        while (b > a && isSpace(s.charAt(b - 1))) b--;
-        return s.substring(a, b);
+        if (s == null || s.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(s.length());
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!isIgnoredChar(c)) sb.append(c);
+        }
+        int a = 0, b = sb.length();
+        while (a < b && isSpace(sb.charAt(a))) a++;
+        while (b > a && isSpace(sb.charAt(b - 1))) b--;
+        return sb.substring(a, b);
     }
 
-    private static Parsed parse(String s) {
-        int start = skip(s, 0);
-        Matcher m = TIME_PREFIX.matcher(s);
-        m.region(start, s.length());
-        if (m.lookingAt()) start = skip(s, m.end());
-        int colon = -1;
-        for (int i = start; i < s.length() && i - start <= 60; i++) {
-            char c = s.charAt(i);
-            if ((c == ':' || c == '：') && (i + 1 >= s.length() || isSpace(s.charAt(i + 1)))) {
-                colon = i;
-                break;
-            }
+    private static String extractVisibleText(CharSequence cs, int start, int end) {
+        if (cs == null || start < 0 || end <= start || end > cs.length()) return "";
+        if (!(cs instanceof Spanned spanned)) {
+            return cs.subSequence(start, end).toString();
         }
-        if (colon <= start) return null;
-        String name = clean(s.substring(start, colon));
-        String body = clean(s.substring(colon + 1));
+        ReplacementSpan[] spans = spanned.getSpans(start, end, ReplacementSpan.class);
+        if (spans.length == 0) {
+            return cs.subSequence(start, end).toString();
+        }
+        StringBuilder sb = new StringBuilder(end - start);
+        for (int i = start; i < end; i++) {
+            boolean replaced = false;
+            for (ReplacementSpan rs : spans) {
+                if (i >= spanned.getSpanStart(rs) && i < spanned.getSpanEnd(rs)) {
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) sb.append(cs.charAt(i));
+        }
+        return sb.toString();
+    }
+
+    private static Parsed parseNameSlice(String rawName, String body, int nameStart, int nameEnd, boolean trustedSpan) {
+        String name = clean(rawName);
+        while (!name.isEmpty() && (name.endsWith(":") || name.endsWith("："))) {
+            name = clean(name.substring(0, name.length() - 1));
+        }
+        if (trustedSpan && name.startsWith("@") && name.length() > 1) {
+            name = clean(name.substring(1));
+        }
         if (name.isEmpty()) return null;
         String login, display;
         Matcher n = NAME_WITH_LOGIN.matcher(name);
         if (n.matches()) {
             display = n.group(1).trim();
             login = n.group(2).toLowerCase(Locale.ROOT);
-        } else if (PLAIN_NAME.matcher(name).matches()) {
+        } else if (trustedSpan || PLAIN_NAME.matcher(name).matches()) {
             display = name;
             login = name.toLowerCase(Locale.ROOT);
         } else {
             return null;
         }
-        return new Parsed(login, display, body, start, colon);
+        return new Parsed(login, display, body, nameStart, nameEnd);
+    }
+
+    private static Parsed parse(CharSequence cs, int anchorOffset) {
+        if (cs == null || cs.length() == 0) return null;
+        String s = cs.toString();
+        Spanned spanned = cs instanceof Spanned sp ? sp : null;
+        ReplacementSpan[] badges = spanned != null
+                ? spanned.getSpans(0, spanned.length(), ReplacementSpan.class)
+                : null;
+        int lineStart = 0;
+        if (anchorOffset > 0 && anchorOffset <= s.length()) {
+            int nl = s.lastIndexOf('\n', Math.min(anchorOffset, s.length() - 1));
+            if (nl >= 0) lineStart = nl + 1;
+        }
+        int start = skip(s, lineStart, badges, spanned);
+        Matcher m = TIME_PREFIX.matcher(s);
+        m.region(start, s.length());
+        if (m.lookingAt()) start = skip(s, m.end(), badges, spanned);
+        int colon = -1;
+        for (int i = start; i < s.length() && i - start <= 120; i++) {
+            char c = s.charAt(i);
+            if (c == '\n') break;
+            if ((c == ':' || c == '：') && (i + 1 >= s.length() || isSpace(s.charAt(i + 1)))) {
+                colon = i;
+                break;
+            }
+        }
+        if (colon <= start) return null;
+        String rawName = extractVisibleText(cs, start, colon);
+        String body = clean(extractVisibleText(cs, colon + 1, s.length()));
+        return parseNameSlice(rawName, body, start, colon, false);
     }
 
     // ===================== タップ =====================
@@ -551,22 +644,91 @@ public final class ChatHistory {
         }
     }
 
+    private static boolean isFollowedByColon(CharSequence text, int pos) {
+        int len = text.length();
+        int i = pos;
+        while (i < len && (isIgnoredChar(text.charAt(i)) || isSpace(text.charAt(i)))) i++;
+        if (i >= len) return false;
+        char c = text.charAt(i);
+        return (c == ':' || c == '：') && (i + 1 >= len || isSpace(text.charAt(i + 1)));
+    }
+
+    private static Hit hitUsernameSpan(Spanned spanned, int off) {
+        int len = spanned.length();
+        ClickableSpan[] spans = spanned.getSpans(0, len, ClickableSpan.class);
+        if (spans.length == 0) return null;
+
+        // Pass 1: exact Twitch ClickableUsernameSpan
+        boolean sawExplicitUsernameSpan = false;
+        for (ClickableSpan span : spans) {
+            if (!isUsernameSpan(span)) continue;
+            sawExplicitUsernameSpan = true;
+            int sStart = spanned.getSpanStart(span);
+            int sEnd = spanned.getSpanEnd(span);
+            if (sStart < 0 || sEnd <= sStart || sEnd > len) continue;
+            int hitEnd = (sEnd < len && (spanned.charAt(sEnd) == ':' || spanned.charAt(sEnd) == '：'))
+                    ? sEnd + 1 : sEnd;
+            if (off < sStart || off > hitEnd) continue;
+            String rawName = extractVisibleText(spanned, sStart, sEnd);
+            Parsed p = parseNameSlice(rawName, "", sStart, sEnd, true);
+            if (p != null) return new Hit(p, span);
+        }
+        if (sawExplicitUsernameSpan) return null;
+
+        // Pass 2: fallback for obfuscated non-URL ClickableSpan directly preceding ": "
+        for (ClickableSpan span : spans) {
+            if (span instanceof URLSpan) continue;
+            int sStart = spanned.getSpanStart(span);
+            int sEnd = spanned.getSpanEnd(span);
+            if (sStart < 0 || sEnd <= sStart || sEnd > len) continue;
+            int hitEnd = (sEnd < len && (spanned.charAt(sEnd) == ':' || spanned.charAt(sEnd) == '：'))
+                    ? sEnd + 1 : sEnd;
+            if (off < sStart || off > hitEnd) continue;
+            if (!isFollowedByColon(spanned, sEnd)) continue;
+            String rawName = extractVisibleText(spanned, sStart, sEnd);
+            String cleaned = clean(rawName);
+            if (cleaned.isEmpty() || cleaned.startsWith("@")
+                    || cleaned.startsWith("http://") || cleaned.startsWith("https://")
+                    || cleaned.contains("<message deleted>")) {
+                continue;
+            }
+            Parsed p = parseNameSlice(rawName, "", sStart, sEnd, true);
+            if (p != null) return new Hit(p, span);
+        }
+        return null;
+    }
+
     private static Hit hitName(TextView tv, float x, float y) {
         Layout layout = tv.getLayout();
         CharSequence text = tv.getText();
-        if (layout == null || text == null) return null;
-        Parsed p = parse(text.toString());
-        if (p == null) return null;
+        if (layout == null || text == null || text.length() == 0) return null;
         float lx = x - tv.getTotalPaddingLeft() + tv.getScrollX();
         float ly = y - tv.getTotalPaddingTop() + tv.getScrollY();
         int line = layout.getLineForVertical((int) ly);
+        if (line < 0 || line >= layout.getLineCount()) return null;
         if (lx < layout.getLineLeft(line) || lx > layout.getLineRight(line)) return null;
         int off = layout.getOffsetForHorizontal(line, lx);
+
+        if (text instanceof Spanned spanned) {
+            Hit spanHit = hitUsernameSpan(spanned, off);
+            if (spanHit != null) return spanHit;
+        }
+
+        Parsed p = parse(text, off);
+        if (p == null) return null;
         if (off < p.nameStart || off > p.colon) return null;
         ClickableSpan span = null;
         if (text instanceof Spanned spanned) {
-            ClickableSpan[] spans = spanned.getSpans(off, off, ClickableSpan.class);
-            if (spans.length > 0) span = spans[0];
+            ClickableSpan[] spans = spanned.getSpans(p.nameStart, p.colon, ClickableSpan.class);
+            for (ClickableSpan candidateSpan : spans) {
+                if (isUsernameSpan(candidateSpan)) {
+                    span = candidateSpan;
+                    break;
+                }
+            }
+            if (span == null && spans.length > 0 && !(spans[0] instanceof URLSpan)) {
+                span = spans[0];
+            }
         }
         return new Hit(p, span);
     }
