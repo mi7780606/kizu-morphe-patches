@@ -135,6 +135,7 @@ public final class ChannelPoints {
         activeChannel = null;
         lastSuccessfulClaimKey = null;
         try { app.morphe.extension.twitch.chat.ChatHistory.onChannelChanged(null); } catch (Throwable ignored) {}
+        try { io.github.bakwudo.uyu.extension.danmaku.DanmakuPatch.onChannelCleared(); } catch (Throwable ignored) {}
     }
 
     /** Called by the existing stable ChannelChatConnectionKey(String,String) hook. */
@@ -144,6 +145,7 @@ public final class ChannelPoints {
         String newLogin = normalize(login);
         if (newId == null && newLogin == null) return;
         try { app.morphe.extension.twitch.chat.ChatHistory.onChannelChanged(newId); } catch (Throwable ignored) {}
+        try { io.github.bakwudo.uyu.extension.danmaku.DanmakuPatch.onChannelChanged(newId, newLogin); } catch (Throwable ignored) {}
 
         ActiveChannel prev = activeChannel;
         String prevId = prev == null ? null : prev.id;

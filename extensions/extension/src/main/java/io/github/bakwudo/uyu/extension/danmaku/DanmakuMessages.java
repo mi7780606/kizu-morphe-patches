@@ -32,6 +32,12 @@ final class DanmakuMessages {
     private static float floodTokens = FLOOD_PER_SECOND;
     private static long floodRefillAt;
 
+    static synchronized void resetFlowState() {
+        recentBodies.clear();
+        floodTokens = FLOOD_PER_SECOND;
+        floodRefillAt = 0;
+    }
+
     /** Deduplicates messages before thinning so replayed batches do not burn flood budget. */
     static List<?> filterNew(List<?> messages) {
         if (messages == null || messages.isEmpty()) return Collections.emptyList();

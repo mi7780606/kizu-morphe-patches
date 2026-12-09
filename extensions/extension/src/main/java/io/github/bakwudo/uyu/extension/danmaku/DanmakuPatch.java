@@ -7,7 +7,9 @@ import android.view.View;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
+import app.morphe.extension.channelpoints.ChannelPoints;
 import app.morphe.extension.twitch.chat.ChatFlow;
 import app.morphe.extension.twitch.chat.ChatHistory;
 import app.morphe.extension.watchlog.WatchTimeTracker;
@@ -19,8 +21,73 @@ public final class DanmakuPatch {
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
     private static volatile WeakReference<DanmakuOverlay> currentOverlay = new WeakReference<>(null);
     private static volatile String lastPlayerStateName = "";
+    private static volatile String activeChannelId;
+    private static volatile String activeChannelLogin;
+    private static final AtomicLong channelGeneration = new AtomicLong();
 
     private DanmakuPatch() {}
+
+    public static void onChannelChanged(String channelId, String channelLogin) {
+        String normId = normalize(channelId);
+        String normLogin = normalize(channelLogin);
+        if (normId == null && normLogin == null) return;
+        boolean changed = (normId != null && !sameIgnoreCase(normId, activeChannelId))
+                || (normId == null && !sameIgnoreCase(normLogin, activeChannelLogin));
+        if (normId != null) activeChannelId = normId;
+        if (normLogin != null) activeChannelLogin = normLogin;
+        if (changed) {
+            channelGeneration.incrementAndGet();
+            DanmakuMessages.resetFlowState();
+            clearCurrentOverlay();
+        }
+    }
+
+    public static void onChannelCleared() {
+        activeChannelId = null;
+        activeChannelLogin = null;
+        channelGeneration.incrementAndGet();
+        DanmakuMessages.resetFlowState();
+        clearCurrentOverlay();
+    }
+
+    private static void clearCurrentOverlay() {
+        Runnable task = () -> {
+            DanmakuOverlay overlay = currentOverlay.get();
+            if (overlay != null) overlay.clear();
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            task.run();
+        } else {
+            mainHandler.post(task);
+        }
+    }
+
+    private static String normalize(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static boolean sameIgnoreCase(String a, String b) {
+        if (a == null) return b == null;
+        return a.equalsIgnoreCase(b);
+    }
+
+    private static boolean isForActiveChannel(String channelId) {
+        String incoming = normalize(channelId);
+        if (incoming == null) return true;
+        String curId = activeChannelId;
+        String curLogin = activeChannelLogin;
+        if (curId == null && curLogin == null) {
+            try {
+                curId = normalize(ChannelPoints.currentChannelId());
+                curLogin = normalize(ChannelPoints.currentChannelLogin());
+            } catch (Throwable ignored) {}
+        }
+        if (curId == null && curLogin == null) return true;
+        return (curId != null && incoming.equalsIgnoreCase(curId))
+                || (curLogin != null && incoming.equalsIgnoreCase(curLogin));
+    }
 
     /** Opens DanmakuQuickSettings on the active player overlay (called from player options gear menu). */
     public static boolean openQuickSettings() {
@@ -91,15 +158,26 @@ public final class DanmakuPatch {
     }
 
     public static void onMessagesReceived(String channelId, List<?> messages, boolean fromHistory) {
+        if (fromHistory) {
+            String norm = normalize(channelId);
+            if (norm != null && !isForActiveChannel(norm)) {
+                activeChannelId = norm;
+                activeChannelLogin = null;
+                channelGeneration.incrementAndGet();
+                DanmakuMessages.resetFlowState();
+                clearCurrentOverlay();
+            }
+        }
         try {
             messages = NgWordFilter.filter(messages);
         } catch (Throwable ignored) {}
         if (messages == null || messages.isEmpty()) return;
         try {
-            if (!fromHistory) ChatFlow.record(messages.size());
-        } catch (Throwable ignored) {}
-        try {
             ChatHistory.onMessages(channelId, messages, fromHistory);
+        } catch (Throwable ignored) {}
+        if (!isForActiveChannel(channelId)) return;
+        try {
+            if (!fromHistory) ChatFlow.record(messages.size());
         } catch (Throwable ignored) {}
         try {
             if (fromHistory) return;
@@ -108,6 +186,7 @@ public final class DanmakuPatch {
                 return;
             }
 
+            final long gen = channelGeneration.get();
             List<?> fresh = DanmakuMessages.filterNew(messages);
             if (fresh.isEmpty()) return;
             int level = ChatFlow.level();
@@ -117,6 +196,7 @@ public final class DanmakuPatch {
             if (comments.isEmpty()) return;
 
             mainHandler.post(() -> {
+                if (gen != channelGeneration.get() || !isForActiveChannel(channelId)) return;
                 DanmakuOverlay overlay = currentOverlay.get();
                 if (overlay != null) overlay.addComments(comments);
             });

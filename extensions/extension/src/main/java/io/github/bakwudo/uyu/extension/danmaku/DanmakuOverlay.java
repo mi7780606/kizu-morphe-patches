@@ -284,6 +284,8 @@ final class DanmakuOverlay {
         for (DanmakuComment comment : comments) danmaku.addComment(comment);
     }
 
+    void clear() { danmaku.clear(); }
+
     void setPaused(boolean paused) { danmaku.setPaused(paused); }
 
     boolean isShown() { return Settings.DANMAKU_ENABLED.get() && isAvailable(); }

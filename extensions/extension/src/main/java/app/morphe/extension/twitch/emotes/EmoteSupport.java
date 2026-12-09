@@ -149,6 +149,7 @@ public final class EmoteSupport {
 
     public static void onChannelChanged(String channelId, String channelName) {
         app.morphe.extension.watchlog.WatchTimeTracker.onChannelChanged(channelId, channelName);
+        try { io.github.bakwudo.uyu.extension.danmaku.DanmakuPatch.onChannelChanged(channelId, channelName); } catch (Throwable ignored) {}
         try {
             String normalized = normalizeChannelId(channelId);
             if (normalized != null) {
