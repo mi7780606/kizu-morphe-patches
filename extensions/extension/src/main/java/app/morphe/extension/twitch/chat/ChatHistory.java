@@ -237,7 +237,7 @@ public final class ChatHistory {
             synchronized (LOCK) {
                 for (Object[] r : rows) {
                     String id = (String) r[0];
-                    if (id != null && SEEN_IDS.put(id, Boolean.TRUE) != null) continue;
+                    if (id != null && !id.isEmpty() && SEEN_IDS.put(id, Boolean.TRUE) != null) continue;
                     add((String) r[1], (String) r[2], (String) r[3], (String) r[4], (Long) r[5], channelId);
                 }
             }
@@ -283,6 +283,13 @@ public final class ChatHistory {
             }
             u.display = display;
             BY_DISPLAY.put(display.toLowerCase(Locale.ROOT), key);
+        }
+        Entry last = u.entries.peekLast();
+        if (last != null
+                && Math.abs(time - last.time) < 5_000L
+                && body.equalsIgnoreCase(last.text)
+                && (channel == null || last.channel == null || channel.equalsIgnoreCase(last.channel))) {
+            return;
         }
         u.entries.addLast(new Entry(time, body, channel));
         total++;

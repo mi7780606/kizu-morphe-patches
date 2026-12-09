@@ -39,6 +39,7 @@ final class MultiStreamIrcClient {
     private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int SOCKET_TIMEOUT_MS = 35_000;
     private static final int PONG_TIMEOUT_MS = 10_000;
+    private static final long SELF_ECHO_DEDUP_MS = 5_000L;
     private static final Random RANDOM = new Random();
 
     interface Listener {
@@ -54,10 +55,19 @@ final class MultiStreamIrcClient {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object writeLock = new Object();
     private final Object channelsLock = new Object();
+    private final Object recentSentLock = new Object();
     private final Set<String> joinedChannels = new LinkedHashSet<>();
+    private final java.util.LinkedHashMap<String, Long> recentSent =
+            new java.util.LinkedHashMap<String, Long>(16, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> eldest) {
+                    return size() > 32;
+                }
+            };
 
     private volatile boolean closed;
     private volatile boolean authenticated;
+    private volatile String authenticatedLogin = "";
     private volatile int backoffMs = 1500;
     private boolean sessionReady;
     private volatile Socket socket;
@@ -154,6 +164,7 @@ final class MultiStreamIrcClient {
                 postSendResult(callback, false, "ログイン状態を確認できませんでした");
                 return;
             }
+            recordLocalSent(channel, cleaned);
             boolean ok = sendRaw("PRIVMSG #" + channel + " :" + cleaned);
             if (ok) {
                 postSendResult(callback, true, null);
@@ -164,6 +175,7 @@ final class MultiStreamIrcClient {
                     });
                 }
             } else {
+                clearLocalSent(channel, cleaned);
                 postSendResult(callback, false, "コメントの送信に失敗しました");
             }
         });
@@ -215,10 +227,12 @@ final class MultiStreamIrcClient {
                 sendRaw("CAP REQ :twitch.tv/tags");
                 if (!authToken.isEmpty() && !login.isEmpty()) {
                     authenticated = true;
+                    authenticatedLogin = login.trim().toLowerCase(Locale.ROOT);
                     sendRaw("PASS oauth:" + authToken);
                     sendRaw("NICK " + login);
                 } else {
                     authenticated = false;
+                    authenticatedLogin = "";
                     sendRaw("NICK justinfan" + (10000 + RANDOM.nextInt(89999)));
                 }
 
@@ -316,6 +330,10 @@ final class MultiStreamIrcClient {
         if (message.startsWith("\u0001ACTION ") && message.endsWith("\u0001") && message.length() > 9) {
             message = message.substring(8, message.length() - 1);
         }
+        String senderLogin = extractSenderLogin(rest, privIdx);
+        if (consumeDuplicateSelfEcho(channel, senderLogin, message)) {
+            return;
+        }
         String emotesTag = extractTag(tags, "emotes");
         DanmakuComment comment = buildDanmakuComment(message, emotesTag);
         if (comment != null && listener != null) {
@@ -323,6 +341,52 @@ final class MultiStreamIrcClient {
                 if (!closed) listener.onDanmakuComment(channel, comment);
             });
         }
+    }
+
+    private static String extractSenderLogin(String rest, int privIdx) {
+        if (rest == null || privIdx <= 1 || rest.charAt(0) != ':') return null;
+        int end = rest.indexOf('!', 1);
+        if (end <= 1 || end >= privIdx) end = rest.indexOf(' ', 1);
+        if (end <= 1 || end > privIdx) return null;
+        return rest.substring(1, end).trim().toLowerCase(Locale.ROOT);
+    }
+
+    private void recordLocalSent(String channel, String cleaned) {
+        String key = buildSentKey(channel, cleaned);
+        if (key == null) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        synchronized (recentSentLock) {
+            recentSent.put(key, now);
+        }
+    }
+
+    private void clearLocalSent(String channel, String cleaned) {
+        String key = buildSentKey(channel, cleaned);
+        if (key == null) return;
+        synchronized (recentSentLock) {
+            recentSent.remove(key);
+        }
+    }
+
+    private boolean consumeDuplicateSelfEcho(String channel, String senderLogin, String message) {
+        String me = authenticatedLogin;
+        if (me == null || me.isEmpty() || senderLogin == null || !me.equals(senderLogin)) return false;
+        String key = buildSentKey(channel, message);
+        if (key == null) return false;
+        long now = android.os.SystemClock.uptimeMillis();
+        synchronized (recentSentLock) {
+            Long at = recentSent.get(key);
+            if (at == null) return false;
+            recentSent.remove(key);
+            return now - at < SELF_ECHO_DEDUP_MS;
+        }
+    }
+
+    private static String buildSentKey(String channel, String text) {
+        if (channel == null || channel.isEmpty() || text == null) return null;
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) return null;
+        return channel + '\0' + trimmed.replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
     }
 
     private static String extractTag(String tags, String key) {

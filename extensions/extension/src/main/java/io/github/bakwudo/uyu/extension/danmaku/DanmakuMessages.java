@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import io.github.bakwudo.uyu.extension.settings.KizuSettings;
@@ -12,10 +13,31 @@ import io.github.bakwudo.uyu.extension.settings.KizuSettings;
  * Turns received chat messages into danmaku comments without regex allocations or redundant seen-id checks.
  */
 final class DanmakuMessages {
+    private static final long SELF_DUP_WINDOW_MS = 5000L;
+
     private static final Map<String, Boolean> seenIds = new LinkedHashMap<>(256, 0.75f, false) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
             return size() > 2000;
+        }
+    };
+
+    /**
+     * Tracks recent (sender, normalized body) pairs to deduplicate local-echo + server-confirmed
+     * deliveries of the user's own messages whose messageIds differ or are null/empty.
+     */
+    private static final Map<String, Long> recentSenderMessages = new LinkedHashMap<>(256, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > 512;
+        }
+    };
+
+    /** Fallback for any local echo that arrives without ChatUserInfo; consumed once on match. */
+    private static final Map<String, Long> pendingAnonBodies = new LinkedHashMap<>(32, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Long> eldest) {
+            return size() > 64;
         }
     };
 
@@ -36,17 +58,26 @@ final class DanmakuMessages {
         recentBodies.clear();
         floodTokens = FLOOD_PER_SECOND;
         floodRefillAt = 0;
+        synchronized (seenIds) {
+            recentSenderMessages.clear();
+            pendingAnonBodies.clear();
+        }
     }
 
-    /** Deduplicates messages before thinning so replayed batches do not burn flood budget. */
+    /** Deduplicates messages before thinning so replayed batches and local echoes do not duplicate. */
     static List<?> filterNew(List<?> messages) {
         if (messages == null || messages.isEmpty()) return Collections.emptyList();
+        long now = android.os.SystemClock.uptimeMillis();
         List<Object> fresh = null;
         synchronized (seenIds) {
             for (int i = 0, n = messages.size(); i < n; i++) {
                 Object message = messages.get(i);
                 String id = ChatMessages.messageId(message);
-                boolean dup = id != null && seenIds.put(id, Boolean.TRUE) != null;
+                boolean hasId = id != null && !id.isEmpty();
+                boolean dup = hasId && seenIds.put(id, Boolean.TRUE) != null;
+                if (!dup && isDuplicateSenderMessageLocked(message, now)) {
+                    dup = true;
+                }
                 if (dup) {
                     if (fresh == null) {
                         fresh = new ArrayList<>(n);
@@ -58,6 +89,154 @@ final class DanmakuMessages {
             }
         }
         return fresh == null ? messages : fresh;
+    }
+
+    private static boolean isDuplicateSenderMessageLocked(Object message, long now) {
+        Object info = ChatMessages.messageInfo(message);
+        if (info == null) return false;
+        String body = dedupBody(info);
+        if (body == null) return false;
+
+        Object ui = ChatMessages.userInfo(info);
+        String uid = normalizeUserId(ui == null ? null : ChatMessages.userId(ui));
+        String login = normalizeLower(ui == null ? null : ChatMessages.userName(ui));
+        String display = normalizeLower(ui == null ? null : ChatMessages.displayName(ui));
+
+        if (uid == null && login == null && display == null) {
+            Long prevAnon = pendingAnonBodies.get(body);
+            if (prevAnon != null && now - prevAnon < SELF_DUP_WINDOW_MS) {
+                return true;
+            }
+            pendingAnonBodies.put(body, now);
+            return false;
+        }
+
+        String kUid = uid != null ? "u:" + uid + '\0' + body : null;
+        String kLogin = login != null ? "l:" + login + '\0' + body : null;
+        String kDisp = display != null ? "d:" + display + '\0' + body : null;
+
+        boolean dup = isRecentLocked(kUid, now)
+                || isRecentLocked(kLogin, now)
+                || isRecentLocked(kDisp, now);
+        Long anonAnchor = null;
+        if (!dup && !pendingAnonBodies.isEmpty()) {
+            Long anonAt = pendingAnonBodies.get(body);
+            if (anonAt != null) {
+                pendingAnonBodies.remove(body);
+                if (now - anonAt < SELF_DUP_WINDOW_MS) {
+                    dup = true;
+                    anonAnchor = anonAt;
+                }
+            }
+        }
+        if (dup) {
+            // Backfill stronger sender keys without extending the original timestamp window.
+            Long anchor = anonAnchor != null ? anonAnchor : oldestRecentLocked(kUid, kLogin, kDisp, now);
+            long recordAt = anchor != null ? anchor : now;
+            if (kUid != null && !isRecentLocked(kUid, now)) recentSenderMessages.put(kUid, recordAt);
+            if (kLogin != null && !isRecentLocked(kLogin, now)) recentSenderMessages.put(kLogin, recordAt);
+            return true;
+        }
+
+        if (kUid != null) recentSenderMessages.put(kUid, now);
+        if (kLogin != null) recentSenderMessages.put(kLogin, now);
+        if (kUid == null && kLogin == null && kDisp != null) {
+            recentSenderMessages.put(kDisp, now);
+        }
+        return false;
+    }
+
+    private static boolean isRecentLocked(String key, long now) {
+        if (key == null) return false;
+        Long at = recentSenderMessages.get(key);
+        return at != null && now - at < SELF_DUP_WINDOW_MS;
+    }
+
+    private static Long oldestRecentLocked(String k1, String k2, String k3, long now) {
+        Long best = null;
+        if (k1 != null) {
+            Long a = recentSenderMessages.get(k1);
+            if (a != null && now - a < SELF_DUP_WINDOW_MS) best = a;
+        }
+        if (k2 != null) {
+            Long a = recentSenderMessages.get(k2);
+            if (a != null && now - a < SELF_DUP_WINDOW_MS && (best == null || a < best)) best = a;
+        }
+        if (k3 != null) {
+            Long a = recentSenderMessages.get(k3);
+            if (a != null && now - a < SELF_DUP_WINDOW_MS && (best == null || a < best)) best = a;
+        }
+        return best;
+    }
+
+    private static String normalizeUserId(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || "0".equals(trimmed) || "-1".equals(trimmed)) return null;
+        return trimmed;
+    }
+
+    private static String normalizeLower(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        return trimmed.isEmpty() ? null : trimmed.toLowerCase(Locale.ROOT);
+    }
+
+    private static String dedupBody(Object info) {
+        List<?> tokens = ChatMessages.tokens(info);
+        if (tokens == null || tokens.isEmpty()) return null;
+        StringBuilder sb = new StringBuilder();
+        boolean lastWasSpace = true;
+        boolean needSpaceBeforeNext = false;
+        for (int i = 0, n = tokens.size(); i < n; i++) {
+            Object token = tokens.get(i);
+            if (token == null) continue;
+            String emoteId = ChatMessages.emoteTokenId(token);
+            boolean isEmote = emoteId != null;
+            String part;
+            if (isEmote) {
+                String emoteText = ChatMessages.emoteTokenText(token);
+                part = (emoteText != null && !emoteText.isEmpty()) ? emoteText : ("\u0001e:" + emoteId);
+            } else {
+                part = ChatMessages.textTokenText(token);
+                if (part == null) part = ChatMessages.mentionTokenText(token);
+                if (part == null) part = ChatMessages.urlTokenUrl(token);
+                if (part == null) {
+                    String prefix = ChatMessages.bitsTokenPrefix(token);
+                    if (prefix != null) part = prefix + ChatMessages.bitsTokenAmount(token);
+                }
+            }
+            if (part == null || part.isEmpty()) continue;
+            if (isEmote && !lastWasSpace) {
+                sb.append(' ');
+                lastWasSpace = true;
+            }
+            for (int j = 0, len = part.length(); j < len; j++) {
+                char c = part.charAt(j);
+                if (c == '\u200B' || c == '\u200E' || c == '\u200F' || c == '\uFEFF') continue;
+                if (Character.isWhitespace(c)) {
+                    if (!lastWasSpace) {
+                        sb.append(' ');
+                        lastWasSpace = true;
+                    }
+                    needSpaceBeforeNext = false;
+                } else {
+                    if (needSpaceBeforeNext && !lastWasSpace) {
+                        sb.append(' ');
+                    }
+                    needSpaceBeforeNext = false;
+                    sb.append(Character.toLowerCase(c));
+                    lastWasSpace = false;
+                }
+            }
+            if (isEmote) {
+                needSpaceBeforeNext = true;
+            }
+        }
+        int len = sb.length();
+        while (len > 0 && sb.charAt(len - 1) == ' ') len--;
+        if (len == 0) return null;
+        return len == sb.length() ? sb.toString() : sb.substring(0, len);
     }
 
     static synchronized List<?> thin(List<?> messages, int level) {
