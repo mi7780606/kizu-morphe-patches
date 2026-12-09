@@ -2,6 +2,7 @@ package app.morphe.extension.twitch.chat;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.PictureInPictureParams;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -10,6 +11,7 @@ import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.text.Editable;
 import android.text.Layout;
 import android.text.SpannableStringBuilder;
@@ -21,6 +23,7 @@ import android.text.style.ForegroundColorSpan;
 import android.text.style.ReplacementSpan;
 import android.text.style.URLSpan;
 import android.util.Log;
+import android.util.Rational;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -54,6 +57,8 @@ import java.util.WeakHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import app.morphe.extension.player.BackgroundAudioPlayer;
+import app.morphe.extension.player.PipControlsBridge;
 import app.morphe.extension.settings.SettingsUi;
 import app.morphe.extension.settings.TwitchUi;
 import io.github.bakwudo.uyu.extension.danmaku.ChatMessages;
@@ -819,6 +824,8 @@ public final class ChatHistory {
                     int year = Calendar.getInstance().get(Calendar.YEAR);
                     String url = "https://dokorisu.2saku.tech/users/stats?platform=twitch&year="
                             + year + "&q=" + Uri.encode(dokorisuQuery);
+                    try { dlg.dismiss(); } catch (Throwable ignored) {}
+                    enterPipForExternalLink(a);
                     try {
                         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -1033,6 +1040,24 @@ public final class ChatHistory {
             tv.setTextColor(here ? primaryColor : secondaryColor);
             tv.setTypeface(Typeface.DEFAULT, here ? Typeface.NORMAL : Typeface.ITALIC);
             return tv;
+        }
+    }
+
+    private static void enterPipForExternalLink(Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+        if (activity.isInPictureInPictureMode()) return;
+        if (BackgroundAudioPlayer.shouldSuppressSystemPip()) return;
+        try {
+            PictureInPictureParams params = PipControlsBridge.getLastParams();
+            if (params == null) {
+                params = new PictureInPictureParams.Builder()
+                        .setAspectRatio(new Rational(16, 9))
+                        .build();
+            }
+            BackgroundAudioPlayer.enterPictureInPictureMode(activity, params);
+        } catch (Throwable t) {
+            Log.w(TAG, "enterPipForExternalLink failed: " + t.getMessage());
         }
     }
 

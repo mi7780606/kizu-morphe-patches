@@ -92,6 +92,10 @@ public final class PipControlsBridge {
         }
     }
 
+    public static PictureInPictureParams getLastParams() {
+        return lastPipParams;
+    }
+
     /**
      * Bytecode hook inside Twitch's {@code Ldyq;->e(ZZ)V} right before
      * {@code PictureInPictureParams.Builder.setActions(List)}.
