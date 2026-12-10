@@ -832,11 +832,11 @@ public final class ChatHistory {
                     String url = "https://dokorisu.2saku.tech/users/stats?platform=twitch&year="
                             + year + "&q=" + Uri.encode(dokorisuQuery);
                     try { dlg.dismiss(); } catch (Throwable ignored) {}
-                    enterPipForExternalLink(a);
                     try {
                         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         a.startActivity(intent);
+                        enterPipForExternalLink(a);
                     } catch (Throwable t) {
                         Log.e(TAG, "dokorisu open failed", t);
                         Toast.makeText(a, "どこリスを開けませんでした", Toast.LENGTH_SHORT).show();
