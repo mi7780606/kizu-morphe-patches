@@ -13,7 +13,9 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
+import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.Log;
@@ -24,8 +26,10 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -81,18 +85,54 @@ public final class TvBet {
 
     private static final int BLUE = 0xFF387AFF;
     private static final int PINK = 0xFFF5009B;
+    private static final long MAX_EVENT_POINTS = 250_000L;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final Object LOGIN_LOCK = new Object();
+    private static final java.util.WeakHashMap<Dialog, Activity> OPEN_DIALOGS = new java.util.WeakHashMap<>();
     private static volatile boolean loginRunning;
     private static volatile long loginSessionSeq;
 
     private TvBet() {}
 
+    public static void onActivityDestroyed(Activity activity) {
+        if (activity == null) return;
+        List<Dialog> toClose = new ArrayList<>();
+        synchronized (OPEN_DIALOGS) {
+            for (java.util.Map.Entry<Dialog, Activity> e : OPEN_DIALOGS.entrySet()) {
+                if (e.getValue() == activity && e.getKey() != null) {
+                    toClose.add(e.getKey());
+                }
+            }
+            for (Dialog d : toClose) OPEN_DIALOGS.remove(d);
+        }
+        for (Dialog d : toClose) {
+            try { if (d.isShowing()) d.dismiss(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void trackDialog(Context c, Dialog dlg) {
+        if (dlg == null) return;
+        Activity a = c instanceof Activity ? (Activity) c : app.morphe.extension.Utils.findActivity(c);
+        if (a != null) {
+            synchronized (OPEN_DIALOGS) {
+                OPEN_DIALOGS.put(dlg, a);
+            }
+        }
+    }
+
+    private static void untrackDialog(Dialog dlg) {
+        if (dlg == null) return;
+        synchronized (OPEN_DIALOGS) {
+            OPEN_DIALOGS.remove(dlg);
+        }
+    }
+
     public static void open(Context c) {
         try {
+            if (!isContextAlive(c)) return;
             if (KizuSettings.TV_TOKEN.get().trim().isEmpty()) showLogin(c);
-            else load(c, null, null, null);
+            else openBetSheetWithLoading(c);
         } catch (Throwable t) {
             Log.e(TAG, "open failed", t);
         }
@@ -172,7 +212,9 @@ public final class TvBet {
             return;
         }
 
+        trackDialog(c, dlg);
         dlg.setOnDismissListener(x -> {
+            untrackDialog(dlg);
             closed.set(true);
             ScheduledFuture<?> task = pollTask.getAndSet(null);
             if (task != null) task.cancel(false);
@@ -278,7 +320,7 @@ public final class TvBet {
                     MAIN.post(() -> {
                         if (closed.get() || !isContextAlive(c)) return;
                         try { dlg.dismiss(); } catch (Throwable ignored) {}
-                        load(c, null, null, null);
+                        openBetSheetWithLoading(c);
                     });
                     return;
                 }
@@ -319,8 +361,8 @@ public final class TvBet {
 
     private static boolean isContextAlive(Context c) {
         if (c == null) return false;
-        Activity a = c instanceof Activity ? (Activity) c : Utils.findActivity(c);
-        return a == null || (!a.isFinishing() && !a.isDestroyed());
+        Activity a = c instanceof Activity ? (Activity) c : app.morphe.extension.Utils.findActivity(c);
+        return a != null && !a.isFinishing() && !a.isDestroyed();
     }
 
     // ---------- 状態の取得 ----------
@@ -409,6 +451,97 @@ public final class TvBet {
         return null;
     }
 
+    private static void openBetSheetWithLoading(Context c) {
+        if (!isContextAlive(c)) return;
+        String channelId = ChannelPoints.currentChannelId();
+        if (channelId == null) {
+            info(c, "予想", "配信を開いてから押してください。");
+            return;
+        }
+        synchronized (OPEN_DIALOGS) {
+            for (Dialog d : OPEN_DIALOGS.keySet()) {
+                if (d != null && d.isShowing() && Boolean.TRUE.equals(d.getWindow() != null
+                        ? d.getWindow().getDecorView().getTag(0x7F7E0091) : null)) {
+                    return;
+                }
+            }
+        }
+        float d = density(c);
+        Dialog dlg = new Dialog(c);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout root = new LinearLayout(c);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(d, 16);
+        root.setPadding(pad, dp(d, 2), pad, pad);
+        TwitchUi.applyBottomSystemInsetPadding(root);
+
+        dlg.setOnDismissListener(x -> {
+            untrackDialog(dlg);
+            cancelCountdown(root);
+        });
+        renderLoadingContent(c, d, dlg, root, "予想の状態を読み込み中…", null);
+
+        ScrollView sv = new ScrollView(c);
+        sv.setFillViewport(true);
+        sv.setBackground(TwitchUi.sheetBackground(c, 16f));
+        sv.setClipToOutline(true);
+        sv.addView(root, new ViewGroup.LayoutParams(-1, -2));
+        dlg.setContentView(sv);
+        if (dlg.getWindow() != null) {
+            dlg.getWindow().getDecorView().setTag(0x7F7E0091, Boolean.TRUE);
+        }
+        trackDialog(c, dlg);
+        placeOverChat(dlg, c, d);
+        dlg.show();
+        placeOverChat(dlg, c, d);
+        load(c, dlg, root, null);
+    }
+
+    private static void renderLoadingContent(Context c, float d, Dialog dlg, LinearLayout root,
+                                             String message, String retryError) {
+        cancelCountdown(root);
+        root.removeAllViews();
+        int primary = SettingsUi.primaryTextColor(c);
+        int secondary = SettingsUi.secondaryTextColor(c);
+
+        root.addView(TwitchUi.dragHandle(c));
+        LinearLayout top = new LinearLayout(c);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(0, dp(d, 4), 0, 0);
+        TextView head = label(c, "予想", 15f, primary, true);
+        top.addView(head, new LinearLayout.LayoutParams(0, -2, 1f));
+        top.addView(TwitchUi.createCloseButton(c, dlg::dismiss));
+        root.addView(top);
+
+        LinearLayout center = new LinearLayout(c);
+        center.setOrientation(LinearLayout.VERTICAL);
+        center.setGravity(Gravity.CENTER);
+        center.setPadding(0, dp(d, 24), 0, dp(d, 24));
+        if (retryError == null) {
+            ProgressBar pb = new ProgressBar(c);
+            center.addView(pb, new LinearLayout.LayoutParams(dp(d, 32), dp(d, 32)));
+            TextView msgTv = label(c, message, 13.5f, secondary, false);
+            msgTv.setGravity(Gravity.CENTER);
+            msgTv.setPadding(0, dp(d, 10), 0, 0);
+            center.addView(msgTv);
+        } else {
+            TextView errTv = label(c, retryError, 13.5f, secondary, false);
+            errTv.setGravity(Gravity.CENTER);
+            center.addView(errTv);
+            TextView retryBtn = TwitchUi.createPrimaryButton(c, "再試行");
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-2, -2);
+            rlp.topMargin = dp(d, 14);
+            retryBtn.setOnClickListener(v -> {
+                renderLoadingContent(c, d, dlg, root, "予想の状態を読み込み中…", null);
+                load(c, dlg, root, null);
+            });
+            center.addView(retryBtn, rlp);
+        }
+        root.addView(center);
+    }
+
     private static void load(Context c, Dialog existingDlg, LinearLayout existingRoot, TextView refreshBtn) {
         String channelId = ChannelPoints.currentChannelId();
         if (channelId == null) {
@@ -416,30 +549,26 @@ public final class TvBet {
                 refreshBtn.setEnabled(true);
                 refreshBtn.setText("更新");
             }
-            info(c, "予想", "配信を開いてから押してください。");
+            if (isContextAlive(c)) info(c, "予想", "配信を開いてから押してください。");
             return;
         }
         KizuRuntime.ioExecutor().execute(() -> {
             State st = fetchState(channelId);
             MAIN.post(() -> {
                 try {
+                    if (!isContextAlive(c)) return;
                     if (existingDlg != null) {
                         if (!existingDlg.isShowing()) return;
                         if (st.error != null) {
                             if (refreshBtn != null) {
                                 refreshBtn.setEnabled(true);
                                 refreshBtn.setText("更新");
+                                info(c, "予想", st.error);
+                            } else if (existingRoot != null && existingRoot.getChildCount() <= 3) {
+                                renderLoadingContent(c, density(c), existingDlg, existingRoot, null, st.error);
+                            } else {
+                                info(c, "予想", st.error);
                             }
-                            if (existingRoot != null) {
-                                View betView = existingRoot.findViewWithTag("kizu_bet_btn");
-                                if (betView instanceof TextView betTv) {
-                                    betTv.setEnabled(true);
-                                    if ("送信中…".contentEquals(betTv.getText())) {
-                                        betTv.setText("賭ける");
-                                    }
-                                }
-                            }
-                            info(c, "予想", st.error);
                         } else {
                             renderBetContent(c, density(c), existingDlg, existingRoot, st);
                         }
@@ -453,7 +582,7 @@ public final class TvBet {
                         refreshBtn.setEnabled(true);
                         refreshBtn.setText("更新");
                     }
-                    info(c, "予想", "表示に失敗しました: " + t);
+                    if (isContextAlive(c)) info(c, "予想", "表示に失敗しました: " + t);
                 }
             });
         });
@@ -473,6 +602,7 @@ public final class TvBet {
     }
 
     private static void showBet(Context c, State st) {
+        if (!isContextAlive(c)) return;
         float d = density(c);
         Dialog dlg = new Dialog(c);
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -481,8 +611,12 @@ public final class TvBet {
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(d, 16);
         root.setPadding(pad, dp(d, 2), pad, pad);
+        TwitchUi.applyBottomSystemInsetPadding(root);
 
-        dlg.setOnDismissListener(x -> cancelCountdown(root));
+        dlg.setOnDismissListener(x -> {
+            untrackDialog(dlg);
+            cancelCountdown(root);
+        });
         renderBetContent(c, d, dlg, root, st);
 
         ScrollView sv = new ScrollView(c);
@@ -491,6 +625,7 @@ public final class TvBet {
         sv.setClipToOutline(true);
         sv.addView(root, new ViewGroup.LayoutParams(-1, -2));
         dlg.setContentView(sv);
+        trackDialog(c, dlg);
         placeOverChat(dlg, c, d);
         dlg.show();
         placeOverChat(dlg, c, d);
@@ -518,6 +653,8 @@ public final class TvBet {
         }
         top.addView(icon, new LinearLayout.LayoutParams(dp(d, 18), dp(d, 18)));
         TextView head = label(c, "  予想" + (st.name != null ? " · " + st.name : ""), 12f, secondary, true);
+        head.setSingleLine(true);
+        head.setEllipsize(TextUtils.TruncateAt.END);
         top.addView(head, new LinearLayout.LayoutParams(0, -2, 1f));
         top.addView(TwitchUi.createCloseButton(c, dlg::dismiss));
         root.addView(top);
@@ -597,10 +734,18 @@ public final class TvBet {
         root.addView(titleView);
 
         String state;
+        final boolean[] windowExpired = {false};
+        final boolean[] betInFlight = {false};
+        final Runnable[] updateRef = {null};
         if (active) {
             if (endMillis > 0L) {
-                long left = Math.max(0L, (endMillis - System.currentTimeMillis()) / 1000L);
-                state = String.format(Locale.US, "受付中 · 残り %d:%02d", left / 60, left % 60);
+                long left = Math.max(0L, (endMillis - System.currentTimeMillis() + 999L) / 1000L);
+                if (left <= 0L) {
+                    windowExpired[0] = true;
+                    state = "締め切り · 結果待ち";
+                } else {
+                    state = String.format(Locale.US, "受付中 · 残り %d:%02d", left / 60, left % 60);
+                }
             } else {
                 state = "受付中";
             }
@@ -609,24 +754,33 @@ public final class TvBet {
         } else {
             state = status;
         }
-        TextView stateView = label(c, state, 13f, active ? SettingsUi.successColor() : secondary, true);
+        TextView stateView = label(c, state, 13f,
+                (active && !windowExpired[0]) ? SettingsUi.successTextColor(c) : secondary, true);
         stateView.setFontFeatureSettings("tnum");
         stateView.setPadding(0, dp(d, 2), 0, 0);
         root.addView(stateView);
 
         // 残り時間を1秒ごとに更新（ダイアログ表示中だけ、endMillis を事前計算）
-        if (active && endMillis > 0L) {
+        if (active && endMillis > 0L && !windowExpired[0]) {
             Runnable tick = new Runnable() {
                 @Override public void run() {
                     if (!dlg.isShowing()) return;
-                    long left = Math.max(0L, (endMillis - System.currentTimeMillis()) / 1000L);
+                    long now = System.currentTimeMillis();
+                    long diff = endMillis - now;
+                    long left = diff > 0L ? (diff + 999L) / 1000L : 0L;
                     if (left > 0L) {
                         stateView.setText(String.format(Locale.US, "受付中 · 残り %d:%02d（%d秒）", left / 60, left % 60, left));
-                        stateView.setTextColor(left <= 10 ? SettingsUi.dangerColor() : SettingsUi.successColor());
-                        MAIN.postDelayed(this, 1000L);
+                        stateView.setTextColor(left <= 10 ? SettingsUi.dangerTextColor(c) : SettingsUi.successTextColor(c));
+                        long nextDelay = Math.max(120L, Math.min(1000L, diff - (left - 1L) * 1000L + 20L));
+                        MAIN.postDelayed(this, nextDelay);
                     } else {
+                        windowExpired[0] = true;
                         stateView.setText("締め切り · 結果待ち");
                         stateView.setTextColor(secondary);
+                        if (updateRef[0] != null) updateRef[0].run();
+                        MAIN.postDelayed(() -> {
+                            if (dlg.isShowing() && !betInFlight[0]) load(c, dlg, root, null);
+                        }, 1500L);
                     }
                 }
             };
@@ -669,11 +823,18 @@ public final class TvBet {
         JSONObject mine = myPrediction(st, ev.optString("id"));
         String mineOutcome = mine == null || mine.optJSONObject("outcome") == null
                 ? null : mine.optJSONObject("outcome").optString("id");
+        long alreadySpent = mine != null ? Math.max(0L, mine.optLong("points")) : 0L;
+        long remainingEventCap = Math.max(0L, MAX_EVENT_POINTS - alreadySpent);
+        final long effectiveMax = st.balance >= 0
+                ? Math.min(st.balance, remainingEventCap)
+                : remainingEventCap;
 
         final int[] selected = {-1};
+        int lockedIdx = -1;
         final LinearLayout[] cards = new LinearLayout[n];
         LinearLayout list = new LinearLayout(c);
         list.setOrientation(n == 2 ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        if (n == 2) list.setBaselineAligned(false);
         list.setPadding(0, dp(d, 10), 0, 0);
         int cp = dp(d, 12);
         for (int i = 0; i < n; i++) {
@@ -693,6 +854,7 @@ public final class TvBet {
 
             TextView t = label(c, o.optString("title"), 14f, primary, true);
             t.setMaxLines(2);
+            t.setEllipsize(TextUtils.TruncateAt.END);
             card.addView(t);
 
             TextView pctView = label(c, pct + "%", 23f, col, true);
@@ -700,7 +862,7 @@ public final class TvBet {
             pctView.setPadding(0, dp(d, 2), 0, 0);
             card.addView(pctView);
 
-            String ratio = op > 0 ? String.format(Locale.US, "1:%.2f", (double) total / op) : "1:—";
+            String ratio = op > 0 ? String.format(Locale.US, "%.2f倍", (double) total / op) : "—";
             TextView ratioView = label(c, "倍率 " + ratio, 12.5f, col, true);
             ratioView.setFontFeatureSettings("tnum");
             card.addView(ratioView);
@@ -712,7 +874,8 @@ public final class TvBet {
             card.addView(ptsView);
 
             if (o.optString("id").equals(mineOutcome)) {
-                TextView m = label(c, "あなた " + num(mine.optLong("points")) + " pt", 11.5f, Color.WHITE, true);
+                lockedIdx = i;
+                TextView m = label(c, "あなた " + num(alreadySpent) + " pt", 11.5f, Color.WHITE, true);
                 m.setFontFeatureSettings("tnum");
                 m.setPadding(dp(d, 7), dp(d, 2), dp(d, 7), dp(d, 2));
                 m.setBackground(TwitchUi.roundedRect(col, 6 * d, 0, 0));
@@ -741,42 +904,82 @@ public final class TvBet {
             return;
         }
 
-        // 賭ける量
-        LinearLayout amount = new LinearLayout(c);
-        amount.setOrientation(LinearLayout.HORIZONTAL);
-        amount.setGravity(Gravity.CENTER_VERTICAL);
-        amount.setPadding(0, dp(d, 14), 0, 0);
-        EditText pts = TwitchUi.createPillInput(c, "ポイント");
+        // 賭ける量（1段目: クリア付き入力欄、2段目: 均等クイックチップ）
+        FrameLayout inputBox = new FrameLayout(c);
+        LinearLayout.LayoutParams ibLp = new LinearLayout.LayoutParams(-1, -2);
+        ibLp.topMargin = dp(d, 12);
+
+        String ptsHint = effectiveMax > 0
+                ? "賭けるポイント（最大 " + num(effectiveMax) + " pt）"
+                : "賭けるポイント";
+        EditText pts = TwitchUi.createPillInput(c, ptsHint);
         pts.setInputType(InputType.TYPE_CLASS_NUMBER);
+        pts.setFilters(new InputFilter[]{new InputFilter.LengthFilter(7)});
         pts.setSingleLine(true);
         pts.setTypeface(Typeface.DEFAULT_BOLD);
         pts.setFontFeatureSettings("tnum");
         pts.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
-        pts.setText(String.valueOf(KizuSettings.PREDICTION_POINTS.get()));
-        amount.addView(pts, new LinearLayout.LayoutParams(0, -2, 1f));
+        pts.setPadding(dp(d, 12), dp(d, 10), dp(d, 38), dp(d, 10));
+        long initialPts = KizuSettings.PREDICTION_POINTS.get();
+        if (effectiveMax > 0) initialPts = Math.min(initialPts, effectiveMax);
+        pts.setText(effectiveMax == 0 ? "0" : String.valueOf(Math.max(1L, initialPts)));
+        inputBox.addView(pts, new FrameLayout.LayoutParams(-1, -2));
 
-        String[] quick = {"+10", "+100", "+1000", "全部"};
-        for (String q : quick) {
-            TextView b = label(c, q, 12.5f, primary, true);
+        TextView clearPtsBtn = label(c, "✕", 13f, secondary, true);
+        clearPtsBtn.setGravity(Gravity.CENTER);
+        clearPtsBtn.setBackground(TwitchUi.selectableBorderlessBackground(c));
+        clearPtsBtn.setOnClickListener(v -> {
+            if (!betInFlight[0] && !windowExpired[0]) {
+                pts.setText("");
+                pts.requestFocus();
+            }
+        });
+        FrameLayout.LayoutParams clrLp = new FrameLayout.LayoutParams(
+                dp(d, 32), dp(d, 32), Gravity.CENTER_VERTICAL | Gravity.END);
+        clrLp.rightMargin = dp(d, 4);
+        inputBox.addView(clearPtsBtn, clrLp);
+        root.addView(inputBox, ibLp);
+
+        LinearLayout quickRow = new LinearLayout(c);
+        quickRow.setOrientation(LinearLayout.HORIZONTAL);
+        quickRow.setGravity(Gravity.CENTER_VERTICAL);
+        quickRow.setPadding(0, dp(d, 6), 0, 0);
+        String[] quick = {"+100", "+1,000", "+1万", "10%", "50%", "最大"};
+        final TextView[] quickBtns = new TextView[quick.length];
+        for (int qi = 0; qi < quick.length; qi++) {
+            final String q = quick[qi];
+            TextView b = label(c, q, 11.5f, primary, true);
+            b.setSingleLine(true);
             b.setGravity(Gravity.CENTER);
-            b.setPadding(dp(d, 9), dp(d, 9), dp(d, 9), dp(d, 9));
+            b.setPadding(dp(d, 4), dp(d, 8), dp(d, 4), dp(d, 8));
             b.setBackground(TwitchUi.ripple(
                     c,
                     TwitchUi.roundedRect(cardBg, 8 * d, Math.max(1, dp(d, 0.75f)), borderCol),
                     8 * d));
-            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-2, -2);
-            bp.leftMargin = dp(d, 5);
+            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (qi > 0) bp.leftMargin = dp(d, 4);
             b.setOnClickListener(v -> {
+                if (betInFlight[0] || windowExpired[0]) return;
                 long cur;
                 try { cur = Long.parseLong(pts.getText().toString().trim()); } catch (Throwable t) { cur = 0; }
-                long next = "全部".equals(q) ? Math.max(0, st.balance) : cur + Long.parseLong(q.substring(1));
-                if (st.balance >= 0) next = Math.min(next, st.balance);
+                long baseCap = st.balance >= 0 ? Math.min(st.balance, remainingEventCap) : remainingEventCap;
+                long next;
+                switch (q) {
+                    case "+100": next = cur + 100L; break;
+                    case "+1,000": next = cur + 1_000L; break;
+                    case "+1万": next = cur + 10_000L; break;
+                    case "10%": next = Math.max(1L, Math.round(baseCap * 0.10)); break;
+                    case "50%": next = Math.max(1L, Math.round(baseCap * 0.50)); break;
+                    default: next = Math.max(0L, baseCap); break;
+                }
+                next = Math.min(next, Math.max(0L, baseCap));
                 pts.setText(String.valueOf(next));
                 pts.setSelection(pts.getText().length());
             });
-            amount.addView(b, bp);
+            quickBtns[qi] = b;
+            quickRow.addView(b, bp);
         }
-        root.addView(amount);
+        root.addView(quickRow);
 
         TextView expect = label(c, "", 12f, secondary, false);
         expect.setFontFeatureSettings("tnum");
@@ -794,15 +997,21 @@ public final class TvBet {
         bbp.topMargin = dp(d, 10);
         root.addView(betBtn, bbp);
 
+        final int finalLockedIdx = lockedIdx;
+        if (finalLockedIdx >= 0) selected[0] = finalLockedIdx;
+
         final long fTotal = total;
         Runnable update = () -> {
+            if (betInFlight[0]) return;
             for (int i = 0; i < n; i++) {
                 if (cards[i] == null) continue;
                 int col = colorOf(outs.optJSONObject(i), i);
                 boolean isSel = i == selected[0];
+                boolean lockedOut = finalLockedIdx >= 0 && i != finalLockedIdx;
                 int fill = isSel
                         ? Color.argb(dark ? 0x26 : 0x16, Color.red(col), Color.green(col), Color.blue(col))
                         : cardBg;
+                cards[i].setAlpha(lockedOut ? 0.48f : 1f);
                 cards[i].setBackground(TwitchUi.ripple(
                         c,
                         TwitchUi.roundedRect(fill, 10 * d,
@@ -810,10 +1019,37 @@ public final class TvBet {
                                 isSel ? col : borderCol),
                         10 * d));
             }
+            if (windowExpired[0]) {
+                pts.setEnabled(false);
+                for (TextView qb : quickBtns) if (qb != null) qb.setEnabled(false);
+                betBtn.setEnabled(false);
+                betBtn.setAlpha(0.6f);
+                betBtn.setText("受付終了");
+                betBtn.setTextColor(secondary);
+                betBtn.setBackground(TwitchUi.roundedRect(cardBg, 10 * d, Math.max(1, dp(d, 0.75f)), borderCol));
+                expect.setTextColor(secondary);
+                expect.setText("予想の受付時間が終了しました");
+                return;
+            }
+            if (remainingEventCap <= 0L) {
+                pts.setEnabled(false);
+                for (TextView qb : quickBtns) if (qb != null) qb.setEnabled(false);
+                betBtn.setEnabled(false);
+                betBtn.setAlpha(0.65f);
+                betBtn.setText("上限（250,000 pt）まで賭け済みです");
+                betBtn.setTextColor(secondary);
+                betBtn.setBackground(TwitchUi.roundedRect(cardBg, 10 * d, Math.max(1, dp(d, 0.75f)), borderCol));
+                expect.setTextColor(secondary);
+                expect.setText("");
+                return;
+            }
+
             int s = selected[0];
             expect.setTextColor(secondary);
             if (s < 0) {
                 expect.setText("");
+                betBtn.setEnabled(true);
+                betBtn.setAlpha(1f);
                 betBtn.setText("選択肢を選んでください");
                 betBtn.setTextColor(secondary);
                 betBtn.setBackground(TwitchUi.ripple(
@@ -826,30 +1062,59 @@ public final class TvBet {
             int col = colorOf(o, s);
             String title = o.optString("title");
             if (title.length() > 14) title = title.substring(0, 14) + "…";
-            betBtn.setText("「" + title + "」に賭ける");
+            String actionVerb = alreadySpent > 0 ? "」に追加で賭ける" : "」に賭ける";
+            betBtn.setText("「" + title + actionVerb);
             betBtn.setTextColor(Color.WHITE);
             betBtn.setBackground(TwitchUi.ripple(c, TwitchUi.roundedRect(col, 10 * d, 0, 0), 10 * d));
             try {
-                long p = Long.parseLong(pts.getText().toString().trim());
+                String raw = pts.getText() == null ? "" : pts.getText().toString().trim();
+                clearPtsBtn.setVisibility(raw.isEmpty() ? View.GONE : View.VISIBLE);
+                long p = raw.isEmpty() ? 0L : Long.parseLong(raw);
                 long op = Math.max(0, o.optLong("totalPoints"));
-                if (p <= 0) { expect.setText(""); return; }
-                long win = Math.round((double) (fTotal + p) * p / (op + p));
-                expect.setText("当たれば約 " + num(win) + " pt（+" + num(win - p) + "）※今の状況での目安");
+                if (p <= 0) {
+                    expect.setText("");
+                    betBtn.setAlpha(0.65f);
+                    return;
+                }
+                if (st.balance >= 0 && p > st.balance) {
+                    expect.setTextColor(SettingsUi.dangerTextColor(c));
+                    expect.setText(st.balance == 0
+                            ? "所持ポイントがありません"
+                            : "所持ポイント（" + num(st.balance) + " pt）を超えています");
+                    betBtn.setAlpha(0.55f);
+                    return;
+                }
+                if (p > remainingEventCap) {
+                    expect.setTextColor(SettingsUi.dangerTextColor(c));
+                    expect.setText("1回の予想の上限（残り " + num(remainingEventCap) + " pt）を超えています");
+                    betBtn.setAlpha(0.55f);
+                    return;
+                }
+                betBtn.setAlpha(1f);
+                double dynOdds = (double) (fTotal + p) / (op + p);
+                long win = Math.round(dynOdds * p);
+                expect.setText(String.format(Locale.US,
+                        "当たれば約 %s pt（+%s · %.2f倍）※現在の目安",
+                        num(win), num(Math.max(0L, win - p)), dynOdds));
             } catch (Throwable t) {
                 expect.setText("");
             }
         };
+        updateRef[0] = update;
+
         for (int i = 0; i < n; i++) {
             if (cards[i] == null) continue;
             final int idx = i;
             cards[i].setOnClickListener(v -> {
+                if (betInFlight[0] || windowExpired[0]) return;
+                if (finalLockedIdx >= 0 && idx != finalLockedIdx) {
+                    expect.setTextColor(SettingsUi.dangerTextColor(c));
+                    expect.setText("すでに賭けた選択肢にのみ追加で賭けられます");
+                    return;
+                }
                 selected[0] = idx;
                 update.run();
             });
-        }
-        for (int i = 0; i < n; i++) {
-            JSONObject o = outs.optJSONObject(i);
-            if (o != null && o.optString("id").equals(mineOutcome)) selected[0] = i;
         }
         pts.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence a, int b, int x, int y) {}
@@ -861,52 +1126,66 @@ public final class TvBet {
         final String eventId = ev.optString("id");
         betBtn.setTag("kizu_bet_btn");
         betBtn.setOnClickListener(v -> {
+            if (betInFlight[0] || windowExpired[0] || remainingEventCap <= 0L) return;
             int s = selected[0];
             if (s < 0) {
-                expect.setTextColor(SettingsUi.dangerColor());
+                expect.setTextColor(SettingsUi.dangerTextColor(c));
                 expect.setText("選択肢をタップして選んでください");
                 return;
             }
-            int p;
-            try { p = Integer.parseInt(pts.getText().toString().trim()); } catch (Throwable t) { p = 0; }
-            if (p < 1) {
-                expect.setTextColor(SettingsUi.dangerColor());
-                expect.setText("ポイントを入れてください");
+            long parsed;
+            try { parsed = Long.parseLong(pts.getText().toString().trim()); } catch (Throwable t) { parsed = 0L; }
+            if (parsed < 1L) {
+                expect.setTextColor(SettingsUi.dangerTextColor(c));
+                expect.setText("1 以上のポイントを入力してください");
                 return;
             }
-            if (st.balance >= 0 && (st.balance == 0 || p > st.balance)) {
-                expect.setTextColor(SettingsUi.dangerColor());
+            if (st.balance >= 0 && (st.balance == 0 || parsed > st.balance)) {
+                expect.setTextColor(SettingsUi.dangerTextColor(c));
                 expect.setText(st.balance == 0
                         ? "所持ポイントがありません"
                         : "所持ポイント（" + num(st.balance) + " pt）を超えています");
                 return;
             }
-            final int fp = p;
+            if (parsed > remainingEventCap) {
+                expect.setTextColor(SettingsUi.dangerTextColor(c));
+                expect.setText("上限（残り " + num(remainingEventCap) + " pt）以内で入力してください");
+                return;
+            }
+            final int fp = (int) parsed;
             final String outcomeId = outs.optJSONObject(s).optString("id");
+            betInFlight[0] = true;
+            pts.setEnabled(false);
+            for (TextView qb : quickBtns) if (qb != null) qb.setEnabled(false);
             betBtn.setEnabled(false);
+            betBtn.setAlpha(0.6f);
             betBtn.setText("送信中…");
             KizuRuntime.ioExecutor().execute(() -> {
                 String[] result = bet(eventId, outcomeId, fp);
                 MAIN.post(() -> {
+                    betInFlight[0] = false;
                     if ("ok".equals(result[0])) {
                         watch(c.getApplicationContext(), st.channelId, eventId);
                         Toast.makeText(c, result[1], Toast.LENGTH_SHORT).show();
                         if (dlg.isShowing()) {
                             load(c, dlg, root, null);
-                        } else {
-                            load(c, null, null, null);
                         }
                     } else if ("reload".equals(result[0])) {
                         Toast.makeText(c, result[1], Toast.LENGTH_SHORT).show();
                         if (dlg.isShowing()) {
                             load(c, dlg, root, null);
-                        } else {
-                            load(c, null, null, null);
                         }
                     } else {
-                        betBtn.setEnabled(true);
-                        update.run();
-                        info(c, "予想", result[1]);
+                        if (dlg.isShowing()) {
+                            pts.setEnabled(!windowExpired[0]);
+                            for (TextView qb : quickBtns) if (qb != null) qb.setEnabled(!windowExpired[0]);
+                            betBtn.setEnabled(!windowExpired[0]);
+                            betBtn.setAlpha(1f);
+                            update.run();
+                            if (isContextAlive(c)) info(c, "予想", result[1]);
+                        } else {
+                            Toast.makeText(c, result[1], Toast.LENGTH_LONG).show();
+                        }
                     }
                 });
             });
@@ -925,6 +1204,7 @@ public final class TvBet {
     }
 
     private static void showHistory(Context c, State st) {
+        if (!isContextAlive(c)) return;
         float d = density(c);
         int primary = SettingsUi.primaryTextColor(c);
         int secondary = SettingsUi.secondaryTextColor(c);
@@ -938,6 +1218,8 @@ public final class TvBet {
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(d, 16);
         root.setPadding(pad, dp(d, 2), pad, pad);
+        TwitchUi.applyBottomSystemInsetPadding(root);
+        dlg.setOnDismissListener(x -> untrackDialog(dlg));
 
         root.addView(TwitchUi.dragHandle(c));
 
@@ -985,7 +1267,7 @@ public final class TvBet {
             scp.topMargin = dp(d, 10);
 
             TextView sum = label(c, scope + "の累計  " + sign(streamNet) + " pt",
-                    19f, streamNet >= 0 ? SettingsUi.successColor() : SettingsUi.dangerColor(), true);
+                    19f, streamNet >= 0 ? SettingsUi.successTextColor(c) : SettingsUi.dangerTextColor(c), true);
             sum.setFontFeatureSettings("tnum");
             summaryCard.addView(sum);
 
@@ -1009,7 +1291,10 @@ public final class TvBet {
                 card.setPadding(cp, cp, cp, cp);
                 card.setBackground(TwitchUi.roundedRect(cardBg, 10 * d, Math.max(1, dp(d, 0.75f)), borderCol));
 
-                card.addView(label(c, e == null ? "予想" : e.optString("title"), 14f, primary, true));
+                TextView evTitleTv = label(c, e == null ? "予想" : e.optString("title"), 14f, primary, true);
+                evTitleTv.setMaxLines(2);
+                evTitleTv.setEllipsize(TextUtils.TruncateAt.END);
+                card.addView(evTitleTv);
 
                 String oid = p.optJSONObject("outcome") == null ? "" : p.optJSONObject("outcome").optString("id");
                 String otitle = "";
@@ -1023,6 +1308,8 @@ public final class TvBet {
                     }
                 }
                 TextView pickLine = label(c, "● " + otitle + "　" + num(p.optLong("points")) + " pt", 13f, col, true);
+                pickLine.setMaxLines(2);
+                pickLine.setEllipsize(TextUtils.TruncateAt.END);
                 pickLine.setFontFeatureSettings("tnum");
                 pickLine.setPadding(0, dp(d, 4), 0, 0);
                 card.addView(pickLine);
@@ -1035,13 +1322,13 @@ public final class TvBet {
                     lc = secondary;
                 } else if ("WIN".equalsIgnoreCase(r)) {
                     line = "的中  " + sign(net(p)) + " pt";
-                    lc = SettingsUi.successColor();
+                    lc = SettingsUi.successTextColor(c);
                 } else if ("REFUND".equalsIgnoreCase(r)) {
                     line = "返金  ±0 pt";
                     lc = secondary;
                 } else {
                     line = "ハズレ  " + sign(net(p)) + " pt";
-                    lc = SettingsUi.dangerColor();
+                    lc = SettingsUi.dangerTextColor(c);
                 }
                 TextView statusBadge = label(c, line, 12.5f, lc, true);
                 statusBadge.setFontFeatureSettings("tnum");
@@ -1064,6 +1351,7 @@ public final class TvBet {
         sv.setClipToOutline(true);
         sv.addView(root, new ViewGroup.LayoutParams(-1, -2));
         dlg.setContentView(sv);
+        trackDialog(c, dlg);
         placeOverChat(dlg, c, d);
         dlg.show();
         placeOverChat(dlg, c, d);
@@ -1075,6 +1363,8 @@ public final class TvBet {
         if (w == null) return;
         w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
         w.setWindowAnimations(android.R.style.Animation_InputMethod);
         DisplayMetrics dm = c.getResources().getDisplayMetrics();
         int screenH = dm.heightPixels;
@@ -1211,6 +1501,80 @@ public final class TvBet {
         }
         if (WATCH_TASKS.get(eventId) != ref) {
             future.cancel(false);
+        }
+    }
+
+    /**
+     * Package-private entry point for {@link PredictionBetter} when {@code TV_TOKEN} is present.
+     * Returns {@code ["ok"|"done"|"retry"|"unauth", detail]}.
+     */
+    static String[] autoBetWithTvToken(String eventId, String outcomeId, int points) {
+        return autoBetWithTvTokenInternal(eventId, outcomeId, points, true);
+    }
+
+    private static String[] autoBetWithTvTokenInternal(
+            String eventId, String outcomeId, int points, boolean allowMaxRetry) {
+        try {
+            JSONObject vars = new JSONObject().put("input", new JSONObject()
+                    .put("eventID", eventId)
+                    .put("outcomeID", outcomeId)
+                    .put("points", points)
+                    .put("transactionID", UUID.randomUUID().toString().replace("-", "")));
+            JSONObject req = new JSONObject()
+                    .put("operationName", "MakeCommunityPointsPredictionMutation")
+                    .put("variables", vars)
+                    .put("query", BET_MUTATION);
+            String[] r = gql(req.toString());
+            if ("401".equals(r[0])) {
+                KizuSettings.TV_TOKEN.save("");
+                stopAllWatches();
+                return new String[]{"unauth", "401"};
+            }
+            JSONObject res = parse(r[1]);
+            JSONObject mp = res == null ? null : path(res, "data", "makePrediction");
+            if (mp == null) {
+                if ("0".equals(r[0]) || r[0].startsWith("5")) {
+                    return new String[]{"retry", "HTTP " + r[0]};
+                }
+                JSONObject req2 = new JSONObject()
+                        .put("operationName", "MakePrediction")
+                        .put("variables", vars)
+                        .put("extensions", new JSONObject().put("persistedQuery",
+                                new JSONObject().put("version", 1).put("sha256Hash", BET_HASH)));
+                String[] r2 = gql(req2.toString());
+                if ("401".equals(r2[0])) {
+                    KizuSettings.TV_TOKEN.save("");
+                    stopAllWatches();
+                    return new String[]{"unauth", "401"};
+                }
+                if ("0".equals(r2[0]) || r2[0].startsWith("5")) {
+                    return new String[]{"retry", "HTTP " + r2[0]};
+                }
+                JSONObject res2 = parse(r2[1]);
+                mp = res2 == null ? null : path(res2, "data", "makePrediction");
+                if (mp == null) {
+                    return new String[]{"done", "gql_rejected"};
+                }
+            }
+            JSONObject err = mp.optJSONObject("error");
+            if (err != null) {
+                String code = err.optString("code", "");
+                int max = err.optInt("maxPointsPerEvent", 0);
+                int spent = err.optInt("userPointsSpent", 0);
+                if (allowMaxRetry && max > 0 && points > max - spent && max - spent > 0
+                        && !"DUPLICATE_PREDICTION".equals(code)) {
+                    return autoBetWithTvTokenInternal(eventId, outcomeId, max - spent, false);
+                }
+                return new String[]{"done", code};
+            }
+            Context ctx = app.morphe.extension.Utils.getContext();
+            String chId = ChannelPoints.currentChannelId();
+            if (ctx != null && chId != null) {
+                watch(ctx.getApplicationContext(), chId, eventId);
+            }
+            return new String[]{"ok", String.valueOf(points)};
+        } catch (Throwable e) {
+            return new String[]{"retry", String.valueOf(e)};
         }
     }
 

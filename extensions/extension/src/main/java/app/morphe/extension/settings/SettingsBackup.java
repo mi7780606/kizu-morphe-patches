@@ -428,10 +428,29 @@ public final class SettingsBackup {
                 putRawPrefValue(editor, secret.getKey(), secret.getValue());
             }
             editor.apply();
-            toast(activity, "設定をインポートしました（" + count + "件）。反映されない項目はアプリを再起動してください");
+            try { SettingsUi.invalidateThemeCache(); } catch (Throwable ignored) {}
+            try { app.morphe.extension.player.NetworkQualityManager.onSettingsChanged(); } catch (Throwable ignored) {}
+            try { PrivacySupport.beforeCrashReport(); } catch (Throwable ignored) {}
+            refreshVisiblePreferenceScreen(activity);
+            toast(activity, "設定をインポートしました（" + count + "件）");
         } catch (Exception ex) {
             Utils.logError("Settings import: apply failed", ex);
             toast(activity, "インポートに失敗しました");
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private static void refreshVisiblePreferenceScreen(Activity activity) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        try {
+            android.app.FragmentManager fm = activity.getFragmentManager();
+            int containerId = activity.getResources().getIdentifier(
+                    "fragment_container", "id", activity.getPackageName());
+            Fragment active = containerId != 0 ? fm.findFragmentById(containerId) : null;
+            if (active instanceof UyuSettingsFragment || active instanceof KizuExtraSettingsFragment) {
+                fm.beginTransaction().detach(active).attach(active).commitAllowingStateLoss();
+            }
+        } catch (Throwable ignored) {
         }
     }
 

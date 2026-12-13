@@ -184,33 +184,12 @@ final class AdBlockOverlay {
             if (current == null) return;
             String login = BlockAdsPatch.getCurrentLiveChannelLogin();
             if (login == null || login.isEmpty()) return;
-            AdBypassOverlayPlayer.start(container, view, current, login);
+            AdBypassOverlayPlayer.start(container, view, current, login, wasAlreadyMuted);
         } catch (Throwable ignored) {}
     }
 
     private View createView(Context context) {
-        float d = context.getResources().getDisplayMetrics().density;
-        FrameLayout layout = new FrameLayout(context);
-        layout.setTag(VIEW_TAG);
-        layout.setBackgroundColor(BG_COLOR);
-        layout.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-            @Override public void onViewAttachedToWindow(View v) {
-                if (v == view) {
-                    detachedFromWindow = false;
-                    mainHandler.removeCallbacks(detachCleanup);
-                    tick();
-                }
-            }
-
-            @Override public void onViewDetachedFromWindow(View v) {
-                if (v != view || finished) return;
-                detachedFromWindow = true;
-                mainHandler.removeCallbacks(tick);
-                mainHandler.removeCallbacks(detachCleanup);
-                mainHandler.postDelayed(detachCleanup, DETACH_GRACE_MS);
-            }
-        });
-
+        final float d = context.getResources().getDisplayMetrics().density;
         LinearLayout card = new LinearLayout(context);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -225,7 +204,7 @@ final class AdBlockOverlay {
         card.addView(icon, iconLp);
 
         TextView title = new TextView(context);
-        title.setText("Ad blocked");
+        title.setText("広告をブロック中");
         title.setTextColor(TEXT_PRIMARY);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -249,6 +228,49 @@ final class AdBlockOverlay {
         LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(progressTrackWidth, dp(d, 3));
         barLp.topMargin = dp(d, 10);
         card.addView(track, barLp);
+
+        FrameLayout layout = new FrameLayout(context) {
+            @Override
+            protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+                super.onSizeChanged(w, h, oldw, oldh);
+                boolean tiny = h > 0 && h < dp(d, 96);
+                boolean compact = !tiny && h > 0 && h < dp(d, 148);
+                icon.setVisibility(tiny ? View.GONE : View.VISIBLE);
+                track.setVisibility(tiny ? View.GONE : View.VISIBLE);
+                if (tiny) {
+                    card.setPadding(dp(d, 10), dp(d, 5), dp(d, 10), dp(d, 5));
+                    title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                    remaining.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+                } else if (compact) {
+                    card.setPadding(dp(d, 14), dp(d, 8), dp(d, 14), dp(d, 8));
+                    title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+                    remaining.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+                } else {
+                    card.setPadding(dp(d, 22), dp(d, 16), dp(d, 22), dp(d, 16));
+                    title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
+                    remaining.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+                }
+            }
+        };
+        layout.setTag(VIEW_TAG);
+        layout.setBackgroundColor(BG_COLOR);
+        layout.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View v) {
+                if (v == view) {
+                    detachedFromWindow = false;
+                    mainHandler.removeCallbacks(detachCleanup);
+                    tick();
+                }
+            }
+
+            @Override public void onViewDetachedFromWindow(View v) {
+                if (v != view || finished) return;
+                detachedFromWindow = true;
+                mainHandler.removeCallbacks(tick);
+                mainHandler.removeCallbacks(detachCleanup);
+                mainHandler.postDelayed(detachCleanup, DETACH_GRACE_MS);
+            }
+        });
 
         layout.addView(card, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -280,8 +302,8 @@ final class AdBlockOverlay {
             lastDisplayedSeconds = seconds;
             if (remaining != null) {
                 remaining.setText(seconds > 0
-                        ? "The stream resumes in " + seconds + " s"
-                        : "The stream resumes soon");
+                        ? "あと " + seconds + " 秒で再開"
+                        : "まもなく再開");
             }
             if (progressFill != null && progressTrackWidth > 0) {
                 long total = Math.max(1000L, endTime - startTime);
@@ -311,7 +333,13 @@ final class AdBlockOverlay {
             return;
         }
         Object current = player.get();
-        if (current == null || breaks.get(current) != this) {
+        if (current == null) {
+            anyActive = !breaks.isEmpty();
+            finish(true);
+            return;
+        }
+        if (breaks.get(current) != this) {
+            anyActive = !breaks.isEmpty();
             return;
         }
         breaks.remove(current);

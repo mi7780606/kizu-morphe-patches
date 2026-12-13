@@ -8,6 +8,7 @@ import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
@@ -29,13 +30,17 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -64,6 +69,11 @@ final class ChannelPickerSheet {
     private static final long SEARCH_DEBOUNCE_MS = 350L;
     private static final int MAX_IMAGE_BYTES = 1024 * 1024;
     private static final Pattern VALID_LOGIN_PATTERN = Pattern.compile("^[a-z0-9_]{3,25}$");
+    private static final Set<String> RESERVED_TWITCH_PATHS = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "videos", "directory", "downloads", "settings", "search", "activate",
+                    "subscriptions", "wallet", "inventory", "drops", "turbo", "prime",
+                    "friends", "messages", "jobs", "p", "legal", "login", "signup", "logout")));
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final ThreadPoolExecutor IMAGE_EXECUTOR = createImageExecutor();
@@ -92,6 +102,10 @@ final class ChannelPickerSheet {
     };
 
     private ChannelPickerSheet() {}
+
+    static void trimMemory() {
+        THUMB_CACHE.evictAll();
+    }
 
     static Dialog show(Context context, String titleText, Set<String> activeLogins, OnChannelPicked callback) {
         return show(context, titleText, activeLogins, callback, null);
@@ -222,6 +236,46 @@ final class ChannelPickerSheet {
             for (MultiStreamApi.ChannelInfo info : items) {
                 boolean active = activeLogins != null && activeLogins.contains(info.login);
                 listBox.addView(buildRow(context, info, active, sheetClosed, () -> {
+                    if (active) {
+                        Toast.makeText(context, "この配信はすでに視聴中です", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    hideKeyboard(context, edit);
+                    dlg.dismiss();
+                    callback.onPicked(info.login, info.displayName);
+                }));
+            }
+        };
+
+        Runnable renderLocalFollowedPreview = () -> {
+            if (sheetClosed.get()) return;
+            List<MultiStreamApi.ChannelInfo> cached = followedCache[0];
+            String q = edit.getText() == null ? "" : edit.getText().toString().trim().toLowerCase(Locale.ROOT);
+            if (cached == null || cached.isEmpty() || q.isEmpty()) {
+                showLoading(context, listBox);
+                return;
+            }
+            List<MultiStreamApi.ChannelInfo> matched = new ArrayList<>();
+            for (MultiStreamApi.ChannelInfo info : cached) {
+                if ((info.login != null && info.login.toLowerCase(Locale.ROOT).contains(q))
+                        || (info.displayName != null && info.displayName.toLowerCase(Locale.ROOT).contains(q))
+                        || (info.game != null && info.game.toLowerCase(Locale.ROOT).contains(q))) {
+                    matched.add(info);
+                }
+            }
+            if (matched.isEmpty()) {
+                showLoading(context, listBox);
+                return;
+            }
+            listBox.removeAllViews();
+            for (MultiStreamApi.ChannelInfo info : matched) {
+                boolean active = activeLogins != null && activeLogins.contains(info.login);
+                listBox.addView(buildRow(context, info, active, sheetClosed, () -> {
+                    if (active) {
+                        Toast.makeText(context, "この配信はすでに視聴中です", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    hideKeyboard(context, edit);
                     dlg.dismiss();
                     callback.onPicked(info.login, info.displayName);
                 }));
@@ -251,7 +305,7 @@ final class ChannelPickerSheet {
 
             int seq = searchSeq.incrementAndGet();
             subTitle.setText("「" + raw + "」を検索中...");
-            showLoading(context, listBox);
+            renderLocalFollowedPreview.run();
 
             KizuRuntime.ioExecutor().execute(() -> {
                 List<MultiStreamApi.ChannelInfo> results = MultiStreamApi.searchLiveChannels(appCtx, raw);
@@ -279,6 +333,14 @@ final class ChannelPickerSheet {
                         for (MultiStreamApi.ChannelInfo info : results) {
                             boolean active = activeLogins != null && activeLogins.contains(info.login);
                             listBox.addView(buildRow(context, info, active, sheetClosed, () -> {
+                                if (active) {
+                                    Toast.makeText(context, "この配信はすでに視聴中です", Toast.LENGTH_SHORT).show();
+                                    return;
+                                }
+                                if (!info.live) {
+                                    Toast.makeText(context, "このチャンネルは現在オフラインです", Toast.LENGTH_SHORT).show();
+                                    return;
+                                }
                                 hideKeyboard(context, edit);
                                 dlg.dismiss();
                                 callback.onPicked(info.login, info.displayName);
@@ -336,6 +398,8 @@ final class ChannelPickerSheet {
                     return;
                 }
                 if (isUrl) return;
+                subTitle.setText("「" + text + "」を検索中...");
+                renderLocalFollowedPreview.run();
                 Runnable run = () -> {
                     if (dlg.isShowing()) executeSearch.run();
                 };
@@ -346,6 +410,7 @@ final class ChannelPickerSheet {
 
         dlg.setOnDismissListener(d -> {
             sheetClosed.set(true);
+            hideKeyboard(context, edit);
             searchSeq.incrementAndGet();
             if (pendingDebounce[0] != null) {
                 MAIN.removeCallbacks(pendingDebounce[0]);
@@ -416,13 +481,36 @@ final class ChannelPickerSheet {
                 && !lower.contains("twitch.tv/")) {
             return null;
         }
-        int q = s.indexOf('?');
-        if (q > 0) s = s.substring(0, q);
-        while (s.endsWith("/")) s = s.substring(0, s.length() - 1);
-        int slash = s.lastIndexOf('/');
-        if (slash < 0 || slash >= s.length() - 1) return null;
-        String candidate = s.substring(slash + 1).replace("@", "").trim().toLowerCase(Locale.ROOT);
-        return VALID_LOGIN_PATTERN.matcher(candidate).matches() ? candidate : null;
+        String normalized = (lower.startsWith("http://") || lower.startsWith("https://"))
+                ? s : ("https://" + s);
+        try {
+            Uri uri = Uri.parse(normalized);
+            String host = uri.getHost();
+            if (host == null) return null;
+            host = host.toLowerCase(Locale.ROOT);
+            if ("clips.twitch.tv".equals(host)) return null;
+            if (!"twitch.tv".equals(host) && !host.endsWith(".twitch.tv")) return null;
+            if ("player.twitch.tv".equals(host)) {
+                String ch = uri.getQueryParameter("channel");
+                if (ch == null) return null;
+                String clean = ch.replace("@", "").trim().toLowerCase(Locale.ROOT);
+                return VALID_LOGIN_PATTERN.matcher(clean).matches() ? clean : null;
+            }
+            List<String> segs = uri.getPathSegments();
+            if (segs == null || segs.isEmpty()) return null;
+            String first = segs.get(0).replace("@", "").trim().toLowerCase(Locale.ROOT);
+            String candidate;
+            if (("popout".equals(first) || "moderator".equals(first)) && segs.size() >= 2) {
+                candidate = segs.get(1).replace("@", "").trim().toLowerCase(Locale.ROOT);
+            } else {
+                candidate = first;
+            }
+            if (RESERVED_TWITCH_PATHS.contains(candidate)) return null;
+            if (segs.size() >= 2 && "clip".equalsIgnoreCase(segs.get(1))) return null;
+            return VALID_LOGIN_PATTERN.matcher(candidate).matches() ? candidate : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static String extractDirectLoginCandidate(String raw) {
@@ -447,7 +535,7 @@ final class ChannelPickerSheet {
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(TwitchUi.dp(c, 4f), TwitchUi.dp(c, 8f), TwitchUi.dp(c, 4f), TwitchUi.dp(c, 8f));
         row.setBackground(TwitchUi.selectableBackground(c));
-        row.setAlpha(info.live ? 1f : 0.65f);
+        row.setAlpha(active ? 0.62f : (info.live ? 1f : 0.65f));
         row.setClickable(true);
         row.setFocusable(true);
         row.setOnClickListener(v -> onClick.run());
@@ -487,6 +575,7 @@ final class ChannelPickerSheet {
         nameRow.setGravity(Gravity.CENTER_VERTICAL);
 
         ImageView avatar = new ImageView(c);
+        avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
         GradientDrawable circle = new GradientDrawable();
         circle.setShape(GradientDrawable.OVAL);
         circle.setColor(bgAlt);
@@ -568,6 +657,7 @@ final class ChannelPickerSheet {
             into.setImageBitmap(cached);
             return;
         }
+        into.setImageBitmap(null);
         into.setTag(url);
         WeakReference<ImageView> ref = new WeakReference<>(into);
         IMAGE_EXECUTOR.execute(() -> {

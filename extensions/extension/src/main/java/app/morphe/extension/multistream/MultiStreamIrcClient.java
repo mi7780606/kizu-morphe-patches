@@ -160,8 +160,12 @@ final class MultiStreamIrcClient {
         }
 
         KizuRuntime.ioExecutor().execute(() -> {
+            if (!sessionReady) {
+                postSendResult(callback, false, "チャットサーバーへ接続中です。少し待ってから送信してください");
+                return;
+            }
             if (!authenticated) {
-                postSendResult(callback, false, "ログイン状態を確認できませんでした");
+                postSendResult(callback, false, "Twitchにログインしていません");
                 return;
             }
             recordLocalSent(channel, cleaned);
@@ -423,8 +427,8 @@ final class MultiStreamIrcClient {
         String trimmed = message.trim();
         if (trimmed.isEmpty()) return null;
 
-        List<EmoteRange> ranges = parseEmoteRanges(emotesTag, message.length());
-        if (ranges.isEmpty() && NgWordFilter.matchesPlainText(trimmed)) {
+        List<EmoteRange> ranges = parseEmoteRanges(emotesTag, message);
+        if (NgWordFilter.matchesPlainText(trimmed)) {
             return null;
         }
 
@@ -462,8 +466,12 @@ final class MultiStreamIrcClient {
         return new DanmakuComment(parts.toArray(new Object[0]));
     }
 
-    private static List<EmoteRange> parseEmoteRanges(String emotesTag, int msgLen) {
-        if (emotesTag == null || emotesTag.isEmpty() || msgLen <= 0) return java.util.Collections.emptyList();
+    private static List<EmoteRange> parseEmoteRanges(String emotesTag, String message) {
+        if (emotesTag == null || emotesTag.isEmpty() || message == null || message.isEmpty()) {
+            return java.util.Collections.emptyList();
+        }
+        int cpLen = message.codePointCount(0, message.length());
+        if (cpLen <= 0) return java.util.Collections.emptyList();
         List<EmoteRange> out = new ArrayList<>();
         String[] entries = emotesTag.split("/");
         for (String entry : entries) {
@@ -476,10 +484,14 @@ final class MultiStreamIrcClient {
                 int dash = span.indexOf('-');
                 if (dash <= 0 || dash >= span.length() - 1) continue;
                 try {
-                    int s = Integer.parseInt(span.substring(0, dash));
-                    int e = Integer.parseInt(span.substring(dash + 1));
-                    if (s >= 0 && e >= s && e < msgLen) {
-                        out.add(new EmoteRange(id, s, e));
+                    int cpStart = Integer.parseInt(span.substring(0, dash));
+                    int cpEnd = Integer.parseInt(span.substring(dash + 1));
+                    if (cpStart >= 0 && cpEnd >= cpStart && cpEnd < cpLen) {
+                        int charStart = message.offsetByCodePoints(0, cpStart);
+                        int charEndExclusive = message.offsetByCodePoints(charStart, cpEnd - cpStart + 1);
+                        if (charEndExclusive > charStart && charEndExclusive <= message.length()) {
+                            out.add(new EmoteRange(id, charStart, charEndExclusive - 1));
+                        }
                     }
                 } catch (Throwable ignored) {}
             }

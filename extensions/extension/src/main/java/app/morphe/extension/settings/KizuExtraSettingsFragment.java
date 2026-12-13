@@ -11,10 +11,13 @@ import android.text.InputType;
 import android.util.Log;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Toast;
 import android.view.View;
 import android.widget.TextView;
+
+import java.util.Locale;
 
 import io.github.bakwudo.uyu.extension.settings.KizuSettings;
 
@@ -106,20 +109,25 @@ public class KizuExtraSettingsFragment extends PreferenceFragment {
                     "フォロー中で「ライブ」を選んだとき、一番上におすすめの配信を4件表示します。");
             addNgWords(screen);
             addNumber(screen, "弾幕で長文を流さない", "この文字数より長いコメントは弾幕に流しません（チャット欄には残ります）。スタンプは1個1文字、0で制限なし（0〜200）",
-                    KizuSettings.DANMAKU_MAX_LENGTH.key, KizuSettings.DANMAKU_MAX_LENGTH.defaultValue, 0, 200);
+                    KizuSettings.DANMAKU_MAX_LENGTH.key, KizuSettings.DANMAKU_MAX_LENGTH.defaultValue, 0, 200,
+                    v -> v == 0 ? "制限なし（長文もすべて流す）" : v + " 文字まで表示（それより長いコメントは非表示）");
             addNumber(screen, "混雑とみなす流速", "毎秒このコメント数以上で、スクロール効果を止めて弾幕を半分程度に間引きます（5〜500）",
-                    KizuSettings.FLOW_BUSY_RATE.key, KizuSettings.FLOW_BUSY_RATE.defaultValue, 5, 500);
+                    KizuSettings.FLOW_BUSY_RATE.key, KizuSettings.FLOW_BUSY_RATE.defaultValue, 5, 500,
+                    v -> "毎秒 " + v + " 件以上");
             addNumber(screen, "激流とみなす流速", "毎秒このコメント数以上で、1件ずつ流すのを止めて弾幕を1秒10件までにします（10〜1000）",
-                    KizuSettings.FLOW_FLOOD_RATE.key, KizuSettings.FLOW_FLOOD_RATE.defaultValue, 10, 1000);
+                    KizuSettings.FLOW_FLOOD_RATE.key, KizuSettings.FLOW_FLOOD_RATE.defaultValue, 10, 1000,
+                    v -> "毎秒 " + v + " 件以上");
             addCrashLog(screen);
             addManualBet(screen);
             addSwitch(screen, KizuSettings.PREDICTION_AUTO.key, KizuSettings.PREDICTION_AUTO.defaultValue,
                     "予想に自動で参加",
                     "予想が始まったら、指定の番号とポイントで自動で賭けます。チャンネルポイント画面の「予想」ボタンからも設定できます。");
             addNumber(screen, "賭ける番号", "1が一番上の選択肢（1〜10）",
-                    KizuSettings.PREDICTION_OUTCOME.key, KizuSettings.PREDICTION_OUTCOME.defaultValue, 1, 10);
-            addNumber(screen, "賭けるポイント", "1回の予想で賭けるポイント",
-                    KizuSettings.PREDICTION_POINTS.key, KizuSettings.PREDICTION_POINTS.defaultValue, 1, 250000);
+                    KizuSettings.PREDICTION_OUTCOME.key, KizuSettings.PREDICTION_OUTCOME.defaultValue, 1, 10,
+                    v -> v + " 番目の選択肢");
+            addNumber(screen, "賭けるポイント", "1回の予想で賭けるポイント（1〜250,000）",
+                    KizuSettings.PREDICTION_POINTS.key, KizuSettings.PREDICTION_POINTS.defaultValue, 1, 250000,
+                    v -> String.format(Locale.JAPAN, "%,d pt", v));
             Preference note = new Preference(SettingsUi.preferenceContext(screen.getContext()));
             note.setSummary("切り替えはすぐに反映されます。");
             note.setSelectable(false);
@@ -261,22 +269,37 @@ public class KizuExtraSettingsFragment extends PreferenceFragment {
         }
     }
 
-    private void addNumber(PreferenceScreen screen, String title, String hint, String key,
-            int def, int min, int max) {
+    private interface IntSummaryFormatter {
+        String format(int value);
+    }
+
+    private void addNumber(PreferenceScreen screen, String title, String description, String key,
+            int def, int min, int max, IntSummaryFormatter summaryFormatter) {
         Preference p = new Preference(SettingsUi.preferenceContext(screen.getContext()));
         p.setTitle(title);
         android.content.SharedPreferences sp = getPreferenceManager().getSharedPreferences();
-        p.setSummary(String.valueOf(readIntSafely(sp, key, def, min, max)));
+        int initial = readIntSafely(sp, key, def, min, max);
+        p.setSummary(summaryFormatter != null ? summaryFormatter.format(initial) : String.valueOf(initial));
         p.setOnPreferenceClickListener(clicked -> {
             Activity a = getActivity();
             if (a == null) return true;
-            EditText text = TwitchUi.createPillInput(a, hint);
+            LinearLayout box = new LinearLayout(a);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setPadding(0, SettingsUi.dp(a, 2), 0, 0);
+            if (description != null && !description.isEmpty()) {
+                TextView descTv = new TextView(a);
+                descTv.setText(description);
+                descTv.setTextColor(SettingsUi.secondaryTextColor(a));
+                descTv.setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 13f);
+                descTv.setLineSpacing(SettingsUi.dp(a, 2), 1f);
+                descTv.setPadding(0, 0, 0, SettingsUi.dp(a, 10));
+                box.addView(descTv);
+            }
+            EditText text = TwitchUi.createPillInput(a, min + " 〜 " + max);
             text.setInputType(InputType.TYPE_CLASS_NUMBER);
             text.setSingleLine(true);
             text.setText(String.valueOf(readIntSafely(sp, key, def, min, max)));
             text.setSelection(text.length());
-            FrameLayout box = new FrameLayout(a);
-            box.setPadding(0, SettingsUi.dp(a, 4), 0, 0);
             box.addView(text);
             TwitchUi.showThemedDialog(
                     a,
@@ -288,10 +311,13 @@ public class KizuExtraSettingsFragment extends PreferenceFragment {
                         try { v = Integer.parseInt(text.getText().toString().trim()); } catch (Throwable t) { v = def; }
                         v = Math.max(min, Math.min(max, v));
                         sp.edit().putInt(key, v).apply();
-                        p.setSummary(String.valueOf(v));
+                        p.setSummary(summaryFormatter != null ? summaryFormatter.format(v) : String.valueOf(v));
                     },
-                    null,
-                    null,
+                    "デフォルト",
+                    () -> {
+                        sp.edit().putInt(key, def).apply();
+                        p.setSummary(summaryFormatter != null ? summaryFormatter.format(def) : String.valueOf(def));
+                    },
                     a.getString(android.R.string.cancel));
             return true;
         });

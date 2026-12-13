@@ -65,7 +65,7 @@ public final class BlockAdsPatch {
         return suppressionMask.get() != 0;
     }
 
-    static boolean isPlayerMuted(Object player) {
+    public static boolean isPlayerMuted(Object player) {
         if (player == null) return false;
         if (readBooleanField(player, "k", false)) return true;
         return invokeFloatGetter(player, "getVolume", 1f) <= 0.01f;

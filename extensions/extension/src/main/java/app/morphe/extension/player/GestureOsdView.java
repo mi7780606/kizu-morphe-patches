@@ -165,6 +165,12 @@ final class GestureOsdView extends View {
     }
 
     @Override
+    protected void onDetachedFromWindow() {
+        hideImmediately();
+        super.onDetachedFromWindow();
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         int w = getWidth();
         int h = getHeight();

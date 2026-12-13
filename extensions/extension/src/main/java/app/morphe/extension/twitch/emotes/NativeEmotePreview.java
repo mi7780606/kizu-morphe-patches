@@ -2,6 +2,8 @@ package app.morphe.extension.twitch.emotes;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.drawable.Animatable;
@@ -12,6 +14,7 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /** Displays third-party emotes in Twitch's own emote-card bottom-sheet layout. */
 public final class NativeEmotePreview {
@@ -69,7 +72,17 @@ public final class NativeEmotePreview {
         content.setPadding(content.getPaddingLeft(), content.getPaddingTop(), content.getPaddingRight(),
                 source.getResources().getDimensionPixelSize(ids[5]));
         name.setText(emote.name);
-        provider.setText(emote.providerLabel() + " emote");
+        name.setClickable(true);
+        name.setOnClickListener(v -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null && emote.name != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("Emote", emote.name));
+                    Toast.makeText(activity, "スタンプ名をコピーしました: " + emote.name, Toast.LENGTH_SHORT).show();
+                }
+            } catch (Throwable ignored) {}
+        });
+        provider.setText(emote.providerLabel() + " スタンプ（名前タップでコピー）");
         dialog.setContentView(root);
         dialog.setOnDismissListener(ignored -> {
             if (drawable instanceof Animatable) ((Animatable) drawable).stop();

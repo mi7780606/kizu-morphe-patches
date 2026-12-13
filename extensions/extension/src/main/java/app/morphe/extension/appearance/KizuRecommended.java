@@ -368,6 +368,7 @@ public final class KizuRecommended {
         LinearLayout nameRow = new LinearLayout(c);
         nameRow.setGravity(Gravity.CENTER_VERTICAL);
         ImageView avatar = new ImageView(c);
+        avatar.setScaleType(ImageView.ScaleType.CENTER_CROP);
         avatar.setClipToOutline(true);
         GradientDrawable circle = new GradientDrawable();
         circle.setShape(GradientDrawable.OVAL);
@@ -435,6 +436,7 @@ public final class KizuRecommended {
         if (url == null || url.isEmpty()) return;
         Bitmap b = IMAGES.get(url);
         if (b != null) { into.setImageBitmap(b); return; }
+        into.setImageBitmap(null);
         into.setTag(url);
         WeakReference<ImageView> targetRef = new WeakReference<>(into);
         KizuRuntime.ioExecutor().execute(() -> {

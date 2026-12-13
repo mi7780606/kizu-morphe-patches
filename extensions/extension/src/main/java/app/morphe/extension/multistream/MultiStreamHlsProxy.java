@@ -210,8 +210,10 @@ final class MultiStreamHlsProxy {
                     return;
                 }
                 session.markCandidateFailed(session.activeBackupType);
+                session.activeBackupProbeUrl = null;
             } else if (res.code == 403 || res.code == 404 || res.code == 410) {
                 session.markCandidateFailed(session.activeBackupType);
+                session.activeBackupProbeUrl = null;
             } else {
                 // Transient network hiccup; don't disrupt playing stream.
                 return;
@@ -267,6 +269,15 @@ final class MultiStreamHlsProxy {
                 session.activeBackupMasterUri = null;
                 session.activeBackupProbeUrl = null;
                 Log.i(TAG, "Ad ended on " + session.login + ", restoring primary HTTPS stream");
+                Uri freshPrimary = MultiStreamApi.fetchPrimaryUsherUri(
+                        session.appContext, session.login, session.primaryPlayerType);
+                if (freshPrimary != null) {
+                    session.primaryMasterUri = freshPrimary;
+                    String freshProbe = resolveProbeVariantUrl(freshPrimary.toString());
+                    if (freshProbe != null) {
+                        session.primaryProbeUrl = freshProbe;
+                    }
+                }
                 notifySwapUri(session, session.primaryMasterUri);
             }
             notifyAdState(session, AdState.NONE, 0f);

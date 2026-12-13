@@ -27,7 +27,11 @@ public final class SecretTextPreference extends Preference {
     @Override
     protected void onClick() {
         Context context = getContext();
-        EditText text = TwitchUi.createPillInput(context, "API_KEY");
+        String current = setting.get();
+        String hintText = (current == null || current.isEmpty())
+                ? "APIキーを入力"
+                : "新しいAPIキーを入力（空欄で変更なし）";
+        EditText text = TwitchUi.createPillInput(context, hintText);
         text.setSingleLine(true);
         text.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         FrameLayout layout = new FrameLayout(context);
@@ -50,6 +54,7 @@ public final class SecretTextPreference extends Preference {
 
     private void setValue(String value) {
         if (!callChangeListener(value)) return;
+        setting.save(value);
         persistString(value);
         updateSummary(value);
         notifyChanged();

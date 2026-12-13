@@ -206,8 +206,16 @@ public final class SettingsUi {
         return 0xFF00C85A;
     }
 
+    public static int successTextColor(Context context) {
+        return isDark(context) ? 0xFF00C85A : 0xFF008A3E;
+    }
+
     public static int dangerColor() {
         return 0xFFEB0400;
+    }
+
+    public static int dangerTextColor(Context context) {
+        return isDark(context) ? 0xFFFF5C5C : 0xFFD40000;
     }
 
     public static int dividerColor(Context context) {

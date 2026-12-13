@@ -76,6 +76,7 @@ public final class Utils {
                 @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
                 @Override public void onActivityDestroyed(Activity activity) {
                     try { MultiStreamManager.onActivityDestroyed(activity); } catch (Throwable ignored) {}
+                    try { app.morphe.extension.channelpoints.TvBet.onActivityDestroyed(activity); } catch (Throwable ignored) {}
                     synchronized (STATUS_MESSAGES) { STATUS_MESSAGES.remove(activity); }
                     if (currentActivity == activity) currentActivity = null;
                 }
@@ -103,6 +104,7 @@ public final class Utils {
         try { EmotePickerImages.trimMemory(); } catch (Throwable ignored) {}
         try { io.github.bakwudo.uyu.extension.danmaku.EmoteImages.clearCache(); } catch (Throwable ignored) {}
         try { KizuRecommended.trimMemory(); } catch (Throwable ignored) {}
+        try { MultiStreamManager.trimMemory(); } catch (Throwable ignored) {}
         try { EmoteSupport.trimDetached(); } catch (Throwable ignored) {}
         if (critical) {
             try { DeletedMessagesSupport.clearCache(); } catch (Throwable ignored) {}

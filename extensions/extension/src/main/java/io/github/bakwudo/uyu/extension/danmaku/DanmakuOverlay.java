@@ -492,9 +492,26 @@ final class DanmakuOverlay {
             return false;
         }
 
-        int size = template != null && template.getLayoutParams().width > 0
+        int defaultSize = template != null && template.getLayoutParams().width > 0
                 ? template.getLayoutParams().width
                 : Math.round(48 * controls.getResources().getDisplayMetrics().density);
+        int activeButtons = 1; // betButton is always shown
+        if (visible) activeButtons++;
+        if (audioOnlyButtonEnabled) activeButtons++;
+        if (multiButtonEnabled) activeButtons++;
+
+        int size = defaultSize;
+        if (backButton != null && backButton.isShown() && backButton.getWidth() > 0 && controls.getWidth() > 0) {
+            buttonRect.set(0, 0, backButton.getWidth(), backButton.getHeight());
+            controls.offsetDescendantRectToMyCoords(backButton, buttonRect);
+            int safeLeft = buttonRect.right + Math.round(4 * controls.getResources().getDisplayMetrics().density);
+            int anchorX = controls.getWidth() - lastValidOffset;
+            int availWidth = anchorX - safeLeft;
+            if (availWidth > 0 && activeButtons * size > availWidth) {
+                int minSize = Math.round(34 * controls.getResources().getDisplayMetrics().density);
+                size = Math.max(minSize, availWidth / activeButtons);
+            }
+        }
         int offset = lastValidOffset;
         boolean layoutChanged = false;
         boolean deferredInitial = false;

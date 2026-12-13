@@ -682,7 +682,8 @@ public final class ChatHistory {
                     ? sEnd + 1 : sEnd;
             if (off < sStart || off > hitEnd) continue;
             String rawName = extractVisibleText(spanned, sStart, sEnd);
-            Parsed p = parseNameSlice(rawName, "", sStart, sEnd, true);
+            String spanBody = extractBodyAfterSpan(spanned, sEnd);
+            Parsed p = parseNameSlice(rawName, spanBody, sStart, sEnd, true);
             if (p != null) return new Hit(p, span);
         }
         if (sawExplicitUsernameSpan) return null;
@@ -704,10 +705,22 @@ public final class ChatHistory {
                     || cleaned.contains("<message deleted>")) {
                 continue;
             }
-            Parsed p = parseNameSlice(rawName, "", sStart, sEnd, true);
+            String spanBody = extractBodyAfterSpan(spanned, sEnd);
+            Parsed p = parseNameSlice(rawName, spanBody, sStart, sEnd, true);
             if (p != null) return new Hit(p, span);
         }
         return null;
+    }
+
+    private static String extractBodyAfterSpan(CharSequence text, int spanEnd) {
+        if (text == null || spanEnd < 0 || spanEnd >= text.length()) return "";
+        int i = spanEnd;
+        int len = text.length();
+        while (i < len && (isIgnoredChar(text.charAt(i)) || isSpace(text.charAt(i)))) i++;
+        if (i < len && (text.charAt(i) == ':' || text.charAt(i) == '：')) {
+            i++;
+        }
+        return clean(extractVisibleText(text, i, len));
     }
 
     private static Hit hitName(TextView tv, float x, float y) {
@@ -777,7 +790,20 @@ public final class ChatHistory {
     private static void showHistory(Activity a, Hit h, TextView tv) {
         try {
             if (a.isFinishing() || a.isDestroyed()) return;
-            float d = a.getResources().getDisplayMetrics().density;
+            android.util.DisplayMetrics dm = a.getResources().getDisplayMetrics();
+            float d = dm.density;
+            if (h.p != null && h.p.body != null && !h.p.body.isEmpty()) {
+                synchronized (LOCK) {
+                    User existing = USERS.get(h.p.login);
+                    if (existing == null && h.p.display != null) {
+                        String mapped = BY_DISPLAY.get(h.p.display.toLowerCase(Locale.ROOT));
+                        if (mapped != null) existing = USERS.get(mapped);
+                    }
+                    if (existing == null || existing.entries.isEmpty()) {
+                        add(h.p.login, h.p.display, null, h.p.body, System.currentTimeMillis(), currentChannel);
+                    }
+                }
+            }
             Snapshot snap = snapshot(h.p);
             String channel = currentChannel;
             boolean hasOther = false;
@@ -809,24 +835,31 @@ public final class ChatHistory {
             displayTv.setTextColor(SettingsUi.primaryTextColor(a));
             displayTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
             displayTv.setTypeface(Typeface.DEFAULT_BOLD);
+            displayTv.setSingleLine(true);
+            displayTv.setEllipsize(TextUtils.TruncateAt.END);
             titleCol.addView(displayTv);
             if (snap.login != null && !snap.login.equalsIgnoreCase(snap.display)) {
                 TextView loginTv = new TextView(a);
                 loginTv.setText("@" + snap.login);
                 loginTv.setTextColor(SettingsUi.secondaryTextColor(a));
                 loginTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+                loginTv.setSingleLine(true);
+                loginTv.setEllipsize(TextUtils.TruncateAt.END);
                 titleCol.addView(loginTv);
             }
-            header.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1f));
+            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, -2, 1f);
+            titleLp.rightMargin = TwitchUi.dp(a, 8f);
+            header.addView(titleCol, titleLp);
 
             String dokorisuQuery = (snap.userId != null && !snap.userId.isEmpty())
                     ? snap.userId
                     : (snap.login != null && !snap.login.isEmpty() ? snap.login : h.p.login);
             if (dokorisuQuery != null && !dokorisuQuery.isEmpty()) {
                 TextView dokorisuBtn = TwitchUi.createSecondaryButton(a, "どこリス");
+                dokorisuBtn.setSingleLine(true);
                 dokorisuBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-                dokorisuBtn.setPadding(TwitchUi.dp(a, 10f), TwitchUi.dp(a, 6f),
-                        TwitchUi.dp(a, 10f), TwitchUi.dp(a, 6f));
+                dokorisuBtn.setPadding(TwitchUi.dp(a, 10f), TwitchUi.dp(a, 7f),
+                        TwitchUi.dp(a, 10f), TwitchUi.dp(a, 7f));
                 dokorisuBtn.setOnClickListener(v -> {
                     int year = Calendar.getInstance().get(Calendar.YEAR);
                     String url = "https://dokorisu.2saku.tech/users/stats?platform=twitch&year="
@@ -848,9 +881,10 @@ public final class ChatHistory {
             }
             if (h.span != null) {
                 TextView profileBtn = TwitchUi.createPrimaryButton(a, "プロフィール");
+                profileBtn.setSingleLine(true);
                 profileBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
-                profileBtn.setPadding(TwitchUi.dp(a, 12f), TwitchUi.dp(a, 6f),
-                        TwitchUi.dp(a, 12f), TwitchUi.dp(a, 6f));
+                profileBtn.setPadding(TwitchUi.dp(a, 12f), TwitchUi.dp(a, 7f),
+                        TwitchUi.dp(a, 12f), TwitchUi.dp(a, 7f));
                 profileBtn.setOnClickListener(v -> {
                     dlg.dismiss();
                     try { h.span.onClick(tv); } catch (Throwable t) { Log.e(TAG, "profile failed", t); }
@@ -913,10 +947,12 @@ public final class ChatHistory {
             HistoryAdapter adapter = new HistoryAdapter(a, d, filtered, channel);
             ListView listView = new ListView(a);
             listView.setAdapter(adapter);
+            listView.setSelector(TwitchUi.selectableBackground(a));
             listView.setDivider(new ColorDrawable(SettingsUi.dividerColor(a)));
             listView.setDividerHeight(Math.max(1, TwitchUi.dp(a, 0.5f)));
             listView.setFooterDividersEnabled(false);
             listView.setHeaderDividersEnabled(false);
+            TwitchUi.enableNestedListScroll(listView);
             listView.setOnItemClickListener((parent, view, position, id) -> {
                 if (position < 0 || position >= filtered.size()) return;
                 Entry entry = filtered.get(position);
@@ -940,7 +976,9 @@ public final class ChatHistory {
             listContainer.addView(emptyTv, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
             listView.setEmptyView(emptyTv);
 
-            int listH = Math.round(a.getResources().getDisplayMetrics().heightPixels * 0.45f);
+            boolean landscape = dm.widthPixels > dm.heightPixels;
+            int listH = Math.max(TwitchUi.dp(a, 140f),
+                    Math.round(dm.heightPixels * (landscape ? 0.36f : 0.45f)));
             root.addView(listContainer, new LinearLayout.LayoutParams(-1, listH));
 
             Runnable updateChipStyle = () -> {
@@ -1040,7 +1078,19 @@ public final class ChatHistory {
             String time = fmt.format(new Date(e.time));
             SpannableStringBuilder sb = new SpannableStringBuilder();
             sb.append(time).append("  ");
-            sb.setSpan(new ForegroundColorSpan(secondaryColor), 0, time.length(),
+            int metaEnd = sb.length();
+            if (!here && e.channel != null && !e.channel.isEmpty()) {
+                boolean numericId = true;
+                for (int i = 0; i < e.channel.length(); i++) {
+                    if (!Character.isDigit(e.channel.charAt(i))) {
+                        numericId = false;
+                        break;
+                    }
+                }
+                sb.append(numericId ? "[別配信] " : "[#" + e.channel + "] ");
+                metaEnd = sb.length();
+            }
+            sb.setSpan(new ForegroundColorSpan(secondaryColor), 0, metaEnd,
                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             sb.append(e.text);
             tv.setText(sb);

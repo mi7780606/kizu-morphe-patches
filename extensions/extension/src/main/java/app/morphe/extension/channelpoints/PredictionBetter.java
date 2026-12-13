@@ -42,7 +42,7 @@ public final class PredictionBetter {
 
     private static final String EVENTS_QUERY =
             "query CommunityPointsPredictionQuery($id: ID!) { user(id: $id) { channel {"
-            + " self { recentPredictions { event { id } } }"
+            + " self { communityPoints { balance } recentPredictions { event { id } } }"
             + " activePredictionEvents { id status createdAt predictionWindowSeconds title"
             + " outcomes { id title } } } } }";
 
@@ -141,7 +141,12 @@ public final class PredictionBetter {
         if (channel == null) return;
 
         Set<String> alreadyBet = new HashSet<>();
+        int balance = -1;
         JSONObject self = channel.optJSONObject("self");
+        if (self != null) {
+            JSONObject cp = self.optJSONObject("communityPoints");
+            if (cp != null) balance = cp.optInt("balance", -1);
+        }
         JSONArray recent = self == null ? null : self.optJSONArray("recentPredictions");
         if (recent != null) {
             for (int i = 0; i < recent.length(); i++) {
@@ -172,14 +177,34 @@ public final class PredictionBetter {
             if (index > outcomes.length()) index = outcomes.length();
             JSONObject outcome = outcomes.optJSONObject(index - 1);
             if (outcome == null) continue;
-            int points = Math.max(1, KizuSettings.PREDICTION_POINTS.get());
-            bet(context, token, eventId, outcome.optString("id", ""), points);
+            if (balance == 0) continue;
+            int points = Math.min(250_000, Math.max(1, KizuSettings.PREDICTION_POINTS.get()));
+            if (balance > 0 && points > balance) {
+                points = balance;
+            }
+            bet(context, token, eventId, outcome.optString("id", ""), points, true);
         }
     }
 
-    private static void bet(Context context, String token, String eventId, String outcomeId, int points) throws Exception {
-        if (outcomeId.isEmpty()) return;
-        String txId = UUID.nameUUIDFromBytes(("kizu-pred:" + eventId).getBytes(StandardCharsets.UTF_8)).toString();
+    private static void bet(Context context, String token, String eventId, String outcomeId,
+                            int points, boolean allowMaxRetry) throws Exception {
+        if (outcomeId.isEmpty() || points < 1) return;
+        String tvToken = KizuSettings.TV_TOKEN.get().trim();
+        if (!tvToken.isEmpty()) {
+            String[] tvRes = TvBet.autoBetWithTvToken(eventId, outcomeId, points);
+            if ("ok".equals(tvRes[0]) || "done".equals(tvRes[0])) {
+                markDone(context, eventId);
+                Log.i(TAG, "tv auto-bet finished: " + tvRes[0] + " (" + tvRes[1] + ") event=" + eventId);
+                return;
+            }
+            if ("retry".equals(tvRes[0])) {
+                return;
+            }
+            // Fall through to mobile attempt only if TV token became invalid/empty.
+        }
+
+        String txId = UUID.nameUUIDFromBytes(
+                ("kizu-pred:" + eventId + ":" + points).getBytes(StandardCharsets.UTF_8)).toString();
         JSONObject input = new JSONObject()
                 .put("eventID", eventId)
                 .put("outcomeID", outcomeId)
@@ -205,10 +230,10 @@ public final class PredictionBetter {
             String code = err.optString("code", "");
             int max = err.optInt("maxPointsPerEvent", 0);
             int spent = err.optInt("userPointsSpent", 0);
-            if (max > 0 && points > max - spent && max - spent > 0 && !"DUPLICATE_PREDICTION".equals(code)) {
+            if (allowMaxRetry && max > 0 && points > max - spent && max - spent > 0
+                    && !"DUPLICATE_PREDICTION".equals(code)) {
                 Log.i(TAG, "retry with max " + (max - spent));
-                markDone(context, eventId);
-                bet(context, token, eventId, outcomeId, max - spent);
+                bet(context, token, eventId, outcomeId, max - spent, false);
                 return;
             }
             Log.i(TAG, "bet error " + code + " event=" + eventId);

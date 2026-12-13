@@ -5,17 +5,21 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.TextureView;
 import android.view.View;
 import android.view.ViewConfiguration;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -23,8 +27,9 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
-import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import app.morphe.extension.KizuRuntime;
 import app.morphe.extension.settings.SettingsUi;
@@ -86,6 +91,12 @@ final class MultiStreamPipOverlay {
     private float centerYRatio = 0.42f;
     private boolean positionInitialized;
     private boolean lastFullWidthVisual;
+    private boolean lastUnmutedVisual;
+    private ScaleGestureDetector scaleDetector;
+    private final float[] touchDownRaw = new float[2];
+    private final int[] touchStartMargin = new int[2];
+    private boolean touchDragging;
+    private boolean touchPinched;
 
     MultiStreamPipOverlay(Activity activity, String login, String displayName) {
         this.activityRef = new WeakReference<>(activity);
@@ -105,8 +116,26 @@ final class MultiStreamPipOverlay {
                 super.onConfigurationChanged(newConfig);
                 syncSystemPipVisibility();
             }
+
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                return handleInterceptTouch(ev);
+            }
+
+            @Override
+            public boolean onTouchEvent(MotionEvent ev) {
+                return handleCardTouch(ev);
+            }
         };
         card.setTag(TAG_VIEW);
+        card.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (!dismissed && !hiddenForSystemPip && positionInitialized) {
+                v.post(() -> {
+                    if (!dismissed && !hiddenForSystemPip) applySizeAndClamp(false);
+                });
+            }
+            return insets;
+        });
         applyCardChrome(false);
         card.setClipToOutline(true);
         card.setElevation(TwitchUi.dp(activity, 14f));
@@ -169,6 +198,9 @@ final class MultiStreamPipOverlay {
         topRow.addView(danmakuBtn);
 
         TextView closeBtn = miniChip(activity, "✕", v -> MultiStreamManager.closePip());
+        if (closeBtn.getLayoutParams() instanceof LinearLayout.LayoutParams clp) {
+            clp.leftMargin = TwitchUi.dp(activity, 9f);
+        }
         topRow.addView(closeBtn);
         hudOverlay.addView(topRow, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
 
@@ -200,8 +232,12 @@ final class MultiStreamPipOverlay {
             if (activePickerDialog != null && activePickerDialog.isShowing()) {
                 try { activePickerDialog.dismiss(); } catch (Throwable ignored) {}
             }
+            Set<String> activeLogins = new HashSet<>();
+            activeLogins.add(channelLogin);
+            String mainLogin = MultiStreamManager.resolveCurrentMainChannel();
+            if (mainLogin != null && !mainLogin.isEmpty()) activeLogins.add(mainLogin);
             activePickerDialog = ChannelPickerSheet.show(act, "サブ小窓の配信を変更",
-                    Collections.singleton(channelLogin),
+                    activeLogins,
                     (newLogin, newDisplay) -> switchChannel(newLogin, newDisplay));
         });
         bottomRow.addView(switchBtn);
@@ -218,13 +254,16 @@ final class MultiStreamPipOverlay {
         hudOverlay.addView(bottomRow, new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
         card.addView(hudOverlay, new FrameLayout.LayoutParams(-1, -1));
 
-        setupDragPinchAndTap(activity, card);
+        setupScaleDetector(activity);
 
         player = new MultiStreamPlayer(activity, new MultiStreamPlayer.Listener() {
             @Override
             public void onStateChanged(boolean loading, String errorMessage) {
                 if (dismissed) return;
                 loadingBar.setVisibility(loading ? View.VISIBLE : View.GONE);
+                if (!loading && errorMessage == null) {
+                    textureView.setAlpha(1f);
+                }
                 if (errorMessage != null) {
                     errorLabel.setText(errorMessage + "\nタップで再読込");
                     errorLabel.setVisibility(View.VISIBLE);
@@ -304,11 +343,20 @@ final class MultiStreamPipOverlay {
         if (dismissed || newLogin == null || newLogin.isEmpty()) return;
         this.channelLogin = newLogin;
         this.displayName = newDisplay != null && !newDisplay.isEmpty() ? newDisplay : newLogin;
+        textureView.setAlpha(0f);
         danmakuView.clear();
         updateTitleBadge();
         reloadStream();
         ircClient.joinChannel(channelLogin);
         showHud();
+    }
+
+    void onHostActivityPaused() {
+        if (dismissed) return;
+        syncSystemPipVisibility();
+        main.removeCallbacks(pipSyncRunnable);
+        main.post(pipSyncRunnable);
+        main.postDelayed(pipSyncRunnable, 120L);
     }
 
     void pause() {
@@ -560,9 +608,14 @@ final class MultiStreamPipOverlay {
     }
 
     private void updateButtons() {
-        muteBtn.setText(player.isMuted() ? "🔇" : "🔊");
+        boolean muted = player == null || player.isMuted();
+        muteBtn.setText(muted ? "🔇" : "🔊");
+        muteBtn.setBackground(TwitchUi.roundedRect(
+                muted ? 0xAA18181B : 0xCC9147FF,
+                TwitchUi.dp(decor.getContext(), 5f), 0, 0));
         danmakuBtn.setTextColor(danmakuEnabled ? 0xFFBF94FF : 0xAAFFFFFF);
         sizeBtn.setText(labelForRatio(currentWidthRatio));
+        applyCardChrome(lastFullWidthVisual);
     }
 
     private static String labelForRatio(float ratio) {
@@ -573,12 +626,17 @@ final class MultiStreamPipOverlay {
     }
 
     private void applyCardChrome(boolean fullWidth) {
-        if (positionInitialized && lastFullWidthVisual == fullWidth) return;
+        boolean unmuted = player != null && !player.isMuted();
+        if (positionInitialized && lastFullWidthVisual == fullWidth && lastUnmutedVisual == unmuted) return;
         lastFullWidthVisual = fullWidth;
+        lastUnmutedVisual = unmuted;
         Context c = decor.getContext();
         float radius = fullWidth ? 0f : TwitchUi.dp(c, 10f);
-        int stroke = fullWidth ? Math.max(1, TwitchUi.dp(c, 1f)) : Math.max(1, TwitchUi.dp(c, 1.5f));
-        card.setBackground(TwitchUi.roundedRect(0xFF0E0E10, radius, stroke, 0xFF9147FF));
+        int stroke = fullWidth
+                ? Math.max(1, TwitchUi.dp(c, 1f))
+                : Math.max(1, TwitchUi.dp(c, unmuted ? 2f : 1.25f));
+        int borderColor = unmuted ? 0xFFA970FF : 0xFF3E3E48;
+        card.setBackground(TwitchUi.roundedRect(0xFF0E0E10, radius, stroke, borderColor));
     }
 
     private void showHud() {
@@ -605,45 +663,83 @@ final class MultiStreamPipOverlay {
         return h > 0 ? h : decor.getResources().getDisplayMetrics().heightPixels;
     }
 
+    @SuppressWarnings("deprecation")
+    private int[] resolveSafeInsets(boolean fullWidth) {
+        Context ctx = decor.getContext();
+        int minPad = fullWidth ? 0 : TwitchUi.dp(ctx, 6f);
+        int left = minPad;
+        int right = minPad;
+        int top = TwitchUi.dp(ctx, 28f);
+        int bottom = TwitchUi.dp(ctx, 24f);
+        WindowInsets wi = decor.getRootWindowInsets();
+        if (wi != null) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets sys = wi.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                left = Math.max(left, sys.left + minPad);
+                right = Math.max(right, sys.right + minPad);
+                top = Math.max(top, sys.top + TwitchUi.dp(ctx, 4f));
+                bottom = Math.max(bottom, sys.bottom + TwitchUi.dp(ctx, 4f));
+            } else {
+                left = Math.max(left, wi.getSystemWindowInsetLeft() + minPad);
+                right = Math.max(right, wi.getSystemWindowInsetRight() + minPad);
+                top = Math.max(top, wi.getSystemWindowInsetTop() + TwitchUi.dp(ctx, 4f));
+                bottom = Math.max(bottom, wi.getSystemWindowInsetBottom() + TwitchUi.dp(ctx, 4f));
+                if (Build.VERSION.SDK_INT >= 28) {
+                    DisplayCutout cutout = wi.getDisplayCutout();
+                    if (cutout != null) {
+                        left = Math.max(left, cutout.getSafeInsetLeft() + minPad);
+                        right = Math.max(right, cutout.getSafeInsetRight() + minPad);
+                        top = Math.max(top, cutout.getSafeInsetTop() + TwitchUi.dp(ctx, 4f));
+                        bottom = Math.max(bottom, cutout.getSafeInsetBottom() + TwitchUi.dp(ctx, 4f));
+                    }
+                }
+            }
+        }
+        return new int[]{left, top, right, bottom};
+    }
+
     private void applySizeAndClamp(boolean preserveCenter) {
         int parentW = parentWidth();
         int parentH = parentHeight();
         Context ctx = decor.getContext();
-        int minW = TwitchUi.dp(ctx, 120f);
-        int topSafe = TwitchUi.dp(ctx, 28f);
-        int bottomSafe = TwitchUi.dp(ctx, 24f);
+        int minW = TwitchUi.dp(ctx, 128f);
+        int[] prelim = resolveSafeInsets(false);
+        int availFullW = Math.max(minW, parentW - (prelim[0] - TwitchUi.dp(ctx, 6f)) - (prelim[2] - TwitchUi.dp(ctx, 6f)));
 
-        int w = Math.max(minW, Math.min(parentW, Math.round(parentW * currentWidthRatio)));
+        int w = Math.max(minW, Math.min(availFullW, Math.round(availFullW * currentWidthRatio)));
+        boolean fullWidth = w >= availFullW - TwitchUi.dp(ctx, 8f);
+        int[] safe = resolveSafeInsets(fullWidth);
+        int leftSafe = safe[0], topSafe = safe[1], rightSafe = safe[2], bottomSafe = safe[3];
+        int maxW = Math.max(minW, parentW - leftSafe - rightSafe);
+        int maxH = Math.max(TwitchUi.dp(ctx, 72f), parentH - topSafe - bottomSafe);
+
+        if (fullWidth) {
+            w = maxW;
+        } else {
+            w = Math.min(w, maxW);
+        }
         int h = Math.round(w * 9f / 16f);
-        int maxH = Math.max(TwitchUi.dp(ctx, 68f), parentH - topSafe - bottomSafe);
         if (h > maxH) {
             h = maxH;
-            w = Math.max(minW, Math.min(parentW, Math.round(h * 16f / 9f)));
+            w = Math.max(minW, Math.min(maxW, Math.round(h * 16f / 9f)));
         }
 
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
         int oldCx = lp.leftMargin + lp.width / 2;
         int oldCy = lp.topMargin + lp.height / 2;
 
-        boolean fullWidth = w >= parentW - TwitchUi.dp(ctx, 8f);
-        int hMargin = fullWidth ? 0 : TwitchUi.dp(ctx, 6f);
-        if (fullWidth) {
-            w = parentW;
-            h = Math.min(maxH, Math.round(w * 9f / 16f));
-        }
-
         lp.width = w;
         lp.height = h;
         if (!positionInitialized) {
             positionInitialized = true;
-            lp.leftMargin = Math.max(hMargin, parentW - w - hMargin);
+            lp.leftMargin = Math.max(leftSafe, parentW - rightSafe - w);
             lp.topMargin = Math.max(topSafe, Math.round(parentH * 0.34f));
         } else if (preserveCenter) {
             lp.leftMargin = oldCx - w / 2;
             lp.topMargin = oldCy - h / 2;
         }
-        lp.leftMargin = Math.max(hMargin, Math.min(Math.max(hMargin, parentW - w - hMargin), lp.leftMargin));
-        lp.topMargin = Math.max(topSafe, Math.min(Math.max(topSafe, parentH - h - bottomSafe), lp.topMargin));
+        lp.leftMargin = Math.max(leftSafe, Math.min(Math.max(leftSafe, parentW - rightSafe - w), lp.leftMargin));
+        lp.topMargin = Math.max(topSafe, Math.min(Math.max(topSafe, parentH - bottomSafe - h), lp.topMargin));
         rememberRelativeRatios(parentW, parentH, lp);
         applyCardChrome(fullWidth);
         card.setLayoutParams(lp);
@@ -652,22 +748,22 @@ final class MultiStreamPipOverlay {
     private void applySizeUsingRelativeRatio(int parentW, int parentH) {
         if (parentW <= 0 || parentH <= 0) return;
         Context ctx = decor.getContext();
-        int minW = TwitchUi.dp(ctx, 120f);
-        int topSafe = TwitchUi.dp(ctx, 28f);
-        int bottomSafe = TwitchUi.dp(ctx, 24f);
-        int maxH = Math.max(TwitchUi.dp(ctx, 68f), parentH - topSafe - bottomSafe);
+        int minW = TwitchUi.dp(ctx, 128f);
+        int[] prelim = resolveSafeInsets(false);
+        int availFullW = Math.max(minW, parentW - (prelim[0] - TwitchUi.dp(ctx, 6f)) - (prelim[2] - TwitchUi.dp(ctx, 6f)));
 
-        int w = Math.max(minW, Math.min(parentW, Math.round(parentW * currentWidthRatio)));
+        int w = Math.max(minW, Math.min(availFullW, Math.round(availFullW * currentWidthRatio)));
+        boolean fullWidth = w >= availFullW - TwitchUi.dp(ctx, 8f);
+        int[] safe = resolveSafeInsets(fullWidth);
+        int leftSafe = safe[0], topSafe = safe[1], rightSafe = safe[2], bottomSafe = safe[3];
+        int maxW = Math.max(minW, parentW - leftSafe - rightSafe);
+        int maxH = Math.max(TwitchUi.dp(ctx, 72f), parentH - topSafe - bottomSafe);
+
+        w = fullWidth ? maxW : Math.min(w, maxW);
         int h = Math.round(w * 9f / 16f);
         if (h > maxH) {
             h = maxH;
-            w = Math.max(minW, Math.min(parentW, Math.round(h * 16f / 9f)));
-        }
-        boolean fullWidth = w >= parentW - TwitchUi.dp(ctx, 8f);
-        int hMargin = fullWidth ? 0 : TwitchUi.dp(ctx, 6f);
-        if (fullWidth) {
-            w = parentW;
-            h = Math.min(maxH, Math.round(w * 9f / 16f));
+            w = Math.max(minW, Math.min(maxW, Math.round(h * 16f / 9f)));
         }
 
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
@@ -675,8 +771,8 @@ final class MultiStreamPipOverlay {
         lp.height = h;
         int targetCx = Math.round(parentW * centerXRatio);
         int targetCy = Math.round(parentH * centerYRatio);
-        lp.leftMargin = Math.max(hMargin, Math.min(Math.max(hMargin, parentW - w - hMargin), targetCx - w / 2));
-        lp.topMargin = Math.max(topSafe, Math.min(Math.max(topSafe, parentH - h - bottomSafe), targetCy - h / 2));
+        lp.leftMargin = Math.max(leftSafe, Math.min(Math.max(leftSafe, parentW - rightSafe - w), targetCx - w / 2));
+        lp.topMargin = Math.max(topSafe, Math.min(Math.max(topSafe, parentH - bottomSafe - h), targetCy - h / 2));
         applyCardChrome(fullWidth);
         card.setLayoutParams(lp);
     }
@@ -688,20 +784,15 @@ final class MultiStreamPipOverlay {
         }
     }
 
-    private void setupDragPinchAndTap(Context ctx, View target) {
-        final float[] downRaw = new float[2];
-        final int[] startMargin = new int[2];
-        final boolean[] dragging = {false};
-        final boolean[] pinched = {false};
-
-        ScaleGestureDetector scaleDetector = new ScaleGestureDetector(
+    private void setupScaleDetector(Context ctx) {
+        scaleDetector = new ScaleGestureDetector(
                 ctx,
                 new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                     @Override
                     public boolean onScaleBegin(ScaleGestureDetector detector) {
                         hasSavedPrePipLayout = false;
-                        pinched[0] = true;
-                        dragging[0] = false;
+                        touchPinched = true;
+                        touchDragging = false;
                         return true;
                     }
 
@@ -711,38 +802,38 @@ final class MultiStreamPipOverlay {
                         if (Float.isNaN(factor) || Float.isInfinite(factor) || factor <= 0f) return false;
                         int parentW = parentWidth();
                         int parentH = parentHeight();
-                        int minW = TwitchUi.dp(ctx, 120f);
-                        int topSafe = TwitchUi.dp(ctx, 28f);
-                        int bottomSafe = TwitchUi.dp(ctx, 24f);
-                        int maxH = Math.max(TwitchUi.dp(ctx, 68f), parentH - topSafe - bottomSafe);
+                        int minW = TwitchUi.dp(ctx, 128f);
+                        int[] prelim = resolveSafeInsets(false);
+                        int availFullW = Math.max(minW,
+                                parentW - (prelim[0] - TwitchUi.dp(ctx, 6f)) - (prelim[2] - TwitchUi.dp(ctx, 6f)));
 
                         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
                         int cx = lp.leftMargin + lp.width / 2;
                         int cy = lp.topMargin + lp.height / 2;
 
-                        int nextW = Math.max(minW, Math.min(parentW, Math.round(lp.width * factor)));
+                        int nextW = Math.max(minW, Math.min(availFullW, Math.round(lp.width * factor)));
+                        boolean fullWidth = nextW >= availFullW - TwitchUi.dp(ctx, 8f);
+                        int[] safe = resolveSafeInsets(fullWidth);
+                        int leftSafe = safe[0], topSafe = safe[1], rightSafe = safe[2], bottomSafe = safe[3];
+                        int maxW = Math.max(minW, parentW - leftSafe - rightSafe);
+                        int maxH = Math.max(TwitchUi.dp(ctx, 72f), parentH - topSafe - bottomSafe);
+
+                        nextW = fullWidth ? maxW : Math.min(nextW, maxW);
                         int nextH = Math.round(nextW * 9f / 16f);
                         if (nextH > maxH) {
                             nextH = maxH;
-                            nextW = Math.max(minW, Math.min(parentW, Math.round(nextH * 16f / 9f)));
-                        }
-
-                        boolean fullWidth = nextW >= parentW - TwitchUi.dp(ctx, 8f);
-                        int hMargin = fullWidth ? 0 : TwitchUi.dp(ctx, 6f);
-                        if (fullWidth) {
-                            nextW = parentW;
-                            nextH = Math.min(maxH, Math.round(nextW * 9f / 16f));
+                            nextW = Math.max(minW, Math.min(maxW, Math.round(nextH * 16f / 9f)));
                         }
 
                         lp.width = nextW;
                         lp.height = nextH;
-                        lp.leftMargin = Math.max(hMargin, Math.min(
-                                Math.max(hMargin, parentW - nextW - hMargin),
+                        lp.leftMargin = Math.max(leftSafe, Math.min(
+                                Math.max(leftSafe, parentW - rightSafe - nextW),
                                 cx - nextW / 2));
                         lp.topMargin = Math.max(topSafe, Math.min(
-                                Math.max(topSafe, parentH - nextH - bottomSafe),
+                                Math.max(topSafe, parentH - bottomSafe - nextH),
                                 cy - nextH / 2));
-                        currentWidthRatio = Math.max(0.25f, Math.min(1f, nextW / (float) Math.max(1, parentW)));
+                        currentWidthRatio = Math.max(0.25f, Math.min(1f, nextW / (float) Math.max(1, availFullW)));
                         rememberRelativeRatios(parentW, parentH, lp);
                         applyCardChrome(fullWidth);
                         card.setLayoutParams(lp);
@@ -750,85 +841,138 @@ final class MultiStreamPipOverlay {
                         return true;
                     }
                 });
+    }
 
-        target.setOnTouchListener((v, event) -> {
+    private boolean handleInterceptTouch(MotionEvent event) {
+        if (scaleDetector != null && event.getPointerCount() > 1) {
             scaleDetector.onTouchEvent(event);
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
-            switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    downRaw[0] = event.getRawX();
-                    downRaw[1] = event.getRawY();
-                    startMargin[0] = lp.leftMargin;
-                    startMargin[1] = lp.topMargin;
-                    dragging[0] = false;
-                    pinched[0] = false;
+        }
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                touchDownRaw[0] = event.getRawX();
+                touchDownRaw[1] = event.getRawY();
+                if (lp != null) {
+                    touchStartMargin[0] = lp.leftMargin;
+                    touchStartMargin[1] = lp.topMargin;
+                }
+                touchDragging = false;
+                touchPinched = false;
+                return false;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                hasSavedPrePipLayout = false;
+                touchPinched = true;
+                touchDragging = false;
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if (touchPinched || touchDragging || event.getPointerCount() > 1) {
                     return true;
-                case MotionEvent.ACTION_POINTER_DOWN:
-                    pinched[0] = true;
-                    dragging[0] = false;
+                }
+                float dx = event.getRawX() - touchDownRaw[0];
+                float dy = event.getRawY() - touchDownRaw[1];
+                if (Math.hypot(dx, dy) > touchSlop) {
+                    hasSavedPrePipLayout = false;
+                    touchDragging = true;
                     return true;
-                case MotionEvent.ACTION_MOVE:
-                    if (scaleDetector.isInProgress() || event.getPointerCount() > 1) {
-                        pinched[0] = true;
-                        return true;
-                    }
-                    if (pinched[0]) return true;
-                    float dx = event.getRawX() - downRaw[0];
-                    float dy = event.getRawY() - downRaw[1];
-                    if (!dragging[0] && (Math.abs(dx) > touchSlop || Math.abs(dy) > touchSlop)) {
-                        hasSavedPrePipLayout = false;
-                        dragging[0] = true;
-                    }
-                    if (dragging[0]) {
-                        int parentW = parentWidth();
-                        int parentH = parentHeight();
-                        boolean fullWidth = lp.width >= parentW - TwitchUi.dp(ctx, 8f);
-                        int hMargin = fullWidth ? 0 : TwitchUi.dp(ctx, 6f);
-                        int topSafe = TwitchUi.dp(ctx, 28f);
-                        int bottomSafe = TwitchUi.dp(ctx, 24f);
-                        lp.leftMargin = Math.max(hMargin, Math.min(
-                                Math.max(hMargin, parentW - lp.width - hMargin),
-                                Math.round(startMargin[0] + dx)));
-                        lp.topMargin = Math.max(topSafe, Math.min(
-                                Math.max(topSafe, parentH - lp.height - bottomSafe),
-                                Math.round(startMargin[1] + dy)));
-                        rememberRelativeRatios(parentW, parentH, lp);
-                        card.setLayoutParams(lp);
-                    }
+                }
+                return false;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                touchDragging = false;
+                touchPinched = false;
+                return false;
+            default:
+                return false;
+        }
+    }
+
+    private boolean handleCardTouch(MotionEvent event) {
+        if (scaleDetector != null) {
+            scaleDetector.onTouchEvent(event);
+        }
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
+        if (lp == null) return false;
+        Context ctx = decor.getContext();
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                touchDownRaw[0] = event.getRawX();
+                touchDownRaw[1] = event.getRawY();
+                touchStartMargin[0] = lp.leftMargin;
+                touchStartMargin[1] = lp.topMargin;
+                touchDragging = false;
+                touchPinched = false;
+                return true;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                touchPinched = true;
+                touchDragging = false;
+                return true;
+            case MotionEvent.ACTION_MOVE:
+                if ((scaleDetector != null && scaleDetector.isInProgress()) || event.getPointerCount() > 1) {
+                    touchPinched = true;
                     return true;
-                case MotionEvent.ACTION_POINTER_UP:
-                    if (event.getPointerCount() == 2) {
-                        int keepIdx = event.getActionIndex() == 0 ? 1 : 0;
-                        downRaw[0] = event.getX(keepIdx) + card.getLeft();
-                        downRaw[1] = event.getY(keepIdx) + card.getTop();
-                        startMargin[0] = lp.leftMargin;
-                        startMargin[1] = lp.topMargin;
+                }
+                if (touchPinched) return true;
+                float dx = event.getRawX() - touchDownRaw[0];
+                float dy = event.getRawY() - touchDownRaw[1];
+                if (!touchDragging && Math.hypot(dx, dy) > touchSlop) {
+                    hasSavedPrePipLayout = false;
+                    touchDragging = true;
+                }
+                if (touchDragging) {
+                    int parentW = parentWidth();
+                    int parentH = parentHeight();
+                    int[] safe = resolveSafeInsets(lastFullWidthVisual);
+                    int leftSafe = safe[0], topSafe = safe[1], rightSafe = safe[2], bottomSafe = safe[3];
+                    lp.leftMargin = Math.max(leftSafe, Math.min(
+                            Math.max(leftSafe, parentW - rightSafe - lp.width),
+                            Math.round(touchStartMargin[0] + dx)));
+                    lp.topMargin = Math.max(topSafe, Math.min(
+                            Math.max(topSafe, parentH - bottomSafe - lp.height),
+                            Math.round(touchStartMargin[1] + dy)));
+                    rememberRelativeRatios(parentW, parentH, lp);
+                    card.setLayoutParams(lp);
+                }
+                return true;
+            case MotionEvent.ACTION_POINTER_UP:
+                if (event.getPointerCount() == 2) {
+                    int keepIdx = event.getActionIndex() == 0 ? 1 : 0;
+                    touchDownRaw[0] = event.getX(keepIdx) + card.getLeft();
+                    touchDownRaw[1] = event.getY(keepIdx) + card.getTop();
+                    touchStartMargin[0] = lp.leftMargin;
+                    touchStartMargin[1] = lp.topMargin;
+                }
+                return true;
+            case MotionEvent.ACTION_UP:
+                if (!touchDragging && !touchPinched) {
+                    if (hudOverlay.getVisibility() == View.VISIBLE) {
+                        hideHud();
+                    } else {
+                        showHud();
                     }
-                    return true;
-                case MotionEvent.ACTION_UP:
-                    if (!dragging[0] && !pinched[0]) {
-                        if (hudOverlay.getVisibility() == View.VISIBLE) {
-                            hideHud();
-                        } else {
-                            showHud();
-                        }
-                    }
-                    return true;
-                default:
-                    return false;
-            }
-        });
+                }
+                touchDragging = false;
+                touchPinched = false;
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                touchDragging = false;
+                touchPinched = false;
+                return true;
+            default:
+                return false;
+        }
     }
 
     private static TextView miniChip(Context c, String label, View.OnClickListener onClick) {
         TextView tv = new TextView(c);
         tv.setText(label);
         tv.setTextColor(Color.WHITE);
-        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
-        tv.setPadding(TwitchUi.dp(c, 6f), TwitchUi.dp(c, 3f), TwitchUi.dp(c, 6f), TwitchUi.dp(c, 3f));
-        tv.setBackground(TwitchUi.roundedRect(0x9918181B, TwitchUi.dp(c, 4f), 0, 0));
+        tv.setMinimumWidth(TwitchUi.dp(c, 30f));
+        tv.setMinimumHeight(TwitchUi.dp(c, 28f));
+        tv.setPadding(TwitchUi.dp(c, 7f), TwitchUi.dp(c, 4.5f), TwitchUi.dp(c, 7f), TwitchUi.dp(c, 4.5f));
+        tv.setBackground(TwitchUi.roundedRect(0xAA18181B, TwitchUi.dp(c, 5f), 0, 0));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
         lp.leftMargin = TwitchUi.dp(c, 4f);
         tv.setLayoutParams(lp);

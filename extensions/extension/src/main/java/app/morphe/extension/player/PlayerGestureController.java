@@ -49,6 +49,7 @@ final class PlayerGestureController {
     private boolean intercepted;
     private boolean brightnessSide;
     private boolean scrollMode;
+    private float downX = -1f;
     private float downY = -1f;
     private int startingVolume;
     private int lastRequestedVolume = -1;
@@ -97,7 +98,9 @@ final class PlayerGestureController {
                     candidate = false;
                     return false;
                 }
-                if (Math.abs(downY - event.getY()) > touchSlop
+                float dy = Math.abs(downY - event.getY());
+                float dx = Math.abs(downX - event.getX());
+                if (dy > touchSlop && dy > dx * 1.2f
                         && (gestureEnabled() || Settings.DISABLE_LANDSCAPE_SWIPE_TO_PORTRAIT.get())) {
                     intercepted = true;
                     return true;
@@ -156,6 +159,7 @@ final class PlayerGestureController {
         host.getLocationOnScreen(wrapperLocation);
         hasWrapperLocation = true;
 
+        downX = event.getX();
         downY = event.getY();
         brightnessSide = isOnBrightnessSide(event.getX());
         boolean adjustGesture = gestureEnabled();
@@ -207,6 +211,8 @@ final class PlayerGestureController {
 
     private boolean isTouchAreaAllowed(float x, float y, boolean includeEdges) {
         if (!isPointInside(playerOverlay, x, y)) return false;
+        // Always leave left/right system Back-gesture edge zones untouched.
+        if (x <= edgeIgnorePx || (host.getWidth() > 0 && x >= host.getWidth() - edgeIgnorePx)) return false;
         if (!includeEdges && (y <= edgeIgnorePx || y >= localBottom(playerOverlay) - edgeIgnorePx)) return false;
         if (oneChatOverlay != null && oneChatOverlay.isShown() && oneChatOverlay.getChildCount() > 0) return false;
         if (chatWrapper != null && chatWrapper.isShown() && isPointInside(chatWrapper, x, y)) return false;
@@ -374,6 +380,7 @@ final class PlayerGestureController {
         intercepted = false;
         brightnessSide = false;
         scrollMode = false;
+        downX = -1f;
         downY = -1f;
         lastRequestedVolume = -1;
         lastActualVolume = -1;

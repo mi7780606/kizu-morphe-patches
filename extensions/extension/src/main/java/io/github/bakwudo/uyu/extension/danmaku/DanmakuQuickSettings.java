@@ -12,10 +12,13 @@ import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
+import android.os.Build;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -40,6 +43,7 @@ final class DanmakuQuickSettings {
     private static final IntSetting[] RESETTABLE = {
             Settings.DANMAKU_ROWS, Settings.DANMAKU_DURATION, Settings.DANMAKU_OPACITY,
             Settings.DANMAKU_AREA, Settings.DANMAKU_MAX_COMMENTS, Settings.DANMAKU_OUTLINE_WIDTH,
+            KizuSettings.DANMAKU_MAX_LENGTH,
     };
 
     private final View anchor;
@@ -119,9 +123,17 @@ final class DanmakuQuickSettings {
         FrameLayout backdrop = new FrameLayout(c);
         backdrop.setBackgroundColor(0x66000000);
         backdrop.setClickable(true);
-        backdrop.setFocusable(false);
+        backdrop.setFocusable(true);
+        backdrop.setFocusableInTouchMode(true);
         backdrop.setTranslationZ(64 * d);
         backdrop.setOnClickListener(v -> dismiss());
+        backdrop.setOnKeyListener((v, keyCode, event) -> {
+            if (keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP) dismiss();
+                return true;
+            }
+            return false;
+        });
 
         LinearLayout root = new LinearLayout(c);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -168,7 +180,7 @@ final class DanmakuQuickSettings {
         addSlider(list, d, "同時に表示する数", Settings.DANMAKU_MAX_COMMENTS, 38,
                 p -> 10 + p * 5, v -> (v - 10) / 5, v -> v + "件");
         addSlider(list, d, "縁取りの太さ", Settings.DANMAKU_OUTLINE_WIDTH, 30,
-                p -> p, v -> v, String::valueOf);
+                p -> p, v -> v, v -> v == 0 ? "なし" : v + "%");
         addSlider(list, d, "長文を流さない（左端でオフ）", KizuSettings.DANMAKU_MAX_LENGTH, 40,
                 p -> p * 5, v -> v / 5, v -> v == 0 ? "制限なし" : v + "文字まで");
 
@@ -190,6 +202,7 @@ final class DanmakuQuickSettings {
 
         backdrop.setAlpha(0f);
         backdrop.animate().alpha(1f).setDuration(150).start();
+        backdrop.post(backdrop::requestFocus);
         root.setAlpha(0f);
         root.setTranslationY(12 * d);
         root.animate().alpha(1f).translationY(0f).setDuration(170).start();
@@ -206,10 +219,33 @@ final class DanmakuQuickSettings {
             anchor.getLocationInWindow(a); c.getLocationInWindow(o);
             left = a[0] - o[0]; top = a[1] - o[1]; w = anchor.getWidth(); h = anchor.getHeight();
         } else { left = 0; top = 0; w = c.getWidth(); h = c.getHeight(); }
-        int width = Math.min(dp(d, 320), Math.max(dp(d, 200), w - m * 2));
-        int height = Math.max(dp(d, 160), h - m * 2);
-        int leftMargin = Math.max(0, left + w - width - m);
-        int topMargin = Math.max(0, top + m);
+
+        int insetTop = 0, insetRight = 0, insetBottom = 0;
+        WindowInsets wi = c.getRootWindowInsets();
+        if (wi != null) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets sys = wi.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                insetTop = sys.top;
+                insetRight = sys.right;
+                insetBottom = sys.bottom;
+            } else {
+                insetTop = wi.getSystemWindowInsetTop();
+                insetRight = wi.getSystemWindowInsetRight();
+                insetBottom = wi.getSystemWindowInsetBottom();
+            }
+        }
+
+        int containerW = c.getWidth() > 0 ? c.getWidth() : w;
+        int containerH = c.getHeight() > 0 ? c.getHeight() : h;
+        int width = Math.min(dp(d, 320), Math.max(dp(d, 220), Math.min(w, containerW - insetRight) - m * 2));
+        int topMargin = Math.max(insetTop + m, top + m);
+        int availH = Math.max(dp(d, 160), containerH - topMargin - insetBottom - m);
+        boolean portrait = containerH > containerW;
+        int desiredH = portrait ? Math.min(dp(d, 370), availH) : Math.min(availH, Math.max(dp(d, 160), h - m * 2));
+        int height = Math.max(dp(d, 160), Math.min(availH, desiredH));
+        int maxRight = Math.min(left + w - m, containerW - insetRight - m);
+        int leftMargin = Math.max(m, maxRight - width);
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) p.getLayoutParams();
         if (lp.width == width && lp.height == height && lp.leftMargin == leftMargin && lp.topMargin == topMargin) return;
         lp.width = width; lp.height = height; lp.leftMargin = leftMargin; lp.topMargin = topMargin;

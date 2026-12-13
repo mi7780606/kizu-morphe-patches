@@ -64,6 +64,7 @@ public final class TextPreference extends Preference {
 
     private void setValue(String value) {
         if (!callChangeListener(value)) return;
+        setting.save(value);
         persistString(value);
         updateSummary(value);
         notifyChanged();

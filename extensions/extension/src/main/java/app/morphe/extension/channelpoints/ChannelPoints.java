@@ -189,14 +189,13 @@ public final class ChannelPoints {
         ClaimResult result = submitClaim(token, id, claimId);
         if (!result.success) {
             log("claim failed: " + result.error);
-            Utils.showClaimStatus("Channel Points claim failed");
+            Utils.showClaimStatus("チャンネルポイントの獲得に失敗しました");
             return;
         }
 
         lastSuccessfulClaimKey = claimKey;
-        String message = result.points > 0
-                ? "Channel Points +" + result.points + " claimed"
-                : "Channel Points +50 claimed";
+        int earned = result.points > 0 ? result.points : 50;
+        String message = "チャンネルポイント +" + earned + " を獲得";
         log("claim success: " + message);
         Utils.showClaimStatus(message);
     }
@@ -297,7 +296,7 @@ public final class ChannelPoints {
 
         int total = claim.optInt("pointsEarnedTotal", 0);
         int baseline = claim.optInt("pointsEarnedBaseline", 0);
-        int points = total >= baseline ? total - baseline : 0;
+        int points = total > 0 ? total : Math.max(0, baseline);
         return ClaimResult.success(points);
     }
 

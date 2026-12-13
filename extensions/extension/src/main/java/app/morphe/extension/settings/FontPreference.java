@@ -101,10 +101,13 @@ public final class FontPreference extends Preference {
             new Handler(Looper.getMainLooper()).post(() -> {
                 if (imported == null) {
                     Toast.makeText(context, "この端末で使用できないフォントファイルです", Toast.LENGTH_SHORT).show();
-                } else if (fragment.isAdded()) {
-                    setValue(imported);
                 } else {
-                    setting.save(imported);
+                    if (fragment.isAdded()) {
+                        setValue(imported);
+                    } else {
+                        setting.save(imported);
+                    }
+                    Toast.makeText(context, "フォントを読み込みました: " + DanmakuFonts.label(imported), Toast.LENGTH_SHORT).show();
                 }
             });
         });
@@ -112,6 +115,7 @@ public final class FontPreference extends Preference {
 
     private void setValue(String value) {
         if (!callChangeListener(value)) return;
+        setting.save(value);
         persistString(value);
         setSummary(DanmakuFonts.label(value));
     }

@@ -241,7 +241,10 @@ public final class DanmakuView extends View {
 
     private void trimPending() {
         int max = overload ? OVERLOAD_MAX_PENDING : NORMAL_MAX_PENDING;
-        while (pending.size() > max) pending.pollFirst();
+        while (pending.size() > max) {
+            DanmakuComment dropped = pending.pollFirst();
+            if (dropped != null) releaseSprite(dropped);
+        }
     }
 
     private void placePending(long now) {
@@ -297,6 +300,8 @@ public final class DanmakuView extends View {
         this.paused = paused;
         lastTick = paused ? -1 : now;
         if (paused) {
+            for (int i = 0, n = incoming.size(); i < n; i++) releaseSprite(incoming.get(i));
+            for (DanmakuComment c : pending) releaseSprite(c);
             incoming.clear();
             pending.clear();
             lastDue = 0;

@@ -13,7 +13,9 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.DisplayCutout;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.TextureView;
 import android.view.View;
 import android.view.Window;
@@ -105,6 +107,9 @@ final class MultiStreamDialog {
             w.setNavigationBarColor(0xFF0E0E10);
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                     | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+            if (Build.VERSION.SDK_INT >= 30) {
+                w.setDecorFitsSystemWindows(false);
+            }
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT);
         }
 
@@ -150,7 +155,7 @@ final class MultiStreamDialog {
         });
         topBar.addView(layoutBtn);
 
-        danmakuToggleBtn = topActionChip(activity, "弾幕", v -> {
+        danmakuToggleBtn = topActionChip(activity, "弾", v -> {
             danmakuEnabled = !danmakuEnabled;
             applyDanmakuState();
             updateTopBarState();
@@ -196,8 +201,14 @@ final class MultiStreamDialog {
         commentInput.setSingleLine(true);
         commentInput.setImeOptions(EditorInfo.IME_ACTION_SEND);
         commentInput.setOnEditorActionListener((v, actionId, event) -> {
-            sendComment();
-            return true;
+            if (actionId == EditorInfo.IME_ACTION_SEND
+                    || actionId == EditorInfo.IME_ACTION_DONE
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                sendComment();
+                return true;
+            }
+            return event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER;
         });
         LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(0, -2, 1f);
         inputLp.rightMargin = TwitchUi.dp(activity, 8f);
@@ -257,12 +268,21 @@ final class MultiStreamDialog {
                 t = insets.getSystemWindowInsetTop();
                 r = insets.getSystemWindowInsetRight();
                 b = insets.getSystemWindowInsetBottom();
+                if (Build.VERSION.SDK_INT >= 28) {
+                    DisplayCutout cutout = insets.getDisplayCutout();
+                    if (cutout != null) {
+                        l = Math.max(l, cutout.getSafeInsetLeft());
+                        t = Math.max(t, cutout.getSafeInsetTop());
+                        r = Math.max(r, cutout.getSafeInsetRight());
+                        b = Math.max(b, cutout.getSafeInsetBottom());
+                    }
+                }
             }
             if (v.getPaddingLeft() != l || v.getPaddingTop() != t
                     || v.getPaddingRight() != r || v.getPaddingBottom() != b) {
                 v.setPadding(l, t, r, b);
             }
-            return insets;
+            return Build.VERSION.SDK_INT >= 30 ? WindowInsets.CONSUMED : insets;
         });
     }
 
@@ -621,10 +641,6 @@ final class MultiStreamDialog {
         if (!KizuSettings.MULTI_STREAM_AUDIO_LOCK.get()) {
             focused.explicitlyMuted = false;
         }
-
-        for (int i = 0; i < slots.size(); i++) {
-            slots.get(i).setFocusedVisual(i == focusedIndex);
-        }
         applyAudioFocus();
         commentInput.setHint("#" + focused.displayName + " へコメント...");
     }
@@ -650,6 +666,8 @@ final class MultiStreamDialog {
             }
             slot.player.setMuted(!shouldUnmute);
             slot.updateSpeakerButton(shouldUnmute, isLockedOwner, highlightBadge);
+            slot.updateBorderVisual(i == focusedIndex, shouldUnmute);
+            slot.updateRoleControls(i);
         }
     }
 
@@ -706,8 +724,11 @@ final class MultiStreamDialog {
         if (focusedIndex < 0 || focusedIndex >= slots.size()) return;
         String targetLogin = slots.get(focusedIndex).login;
         sendBtn.setEnabled(false);
+        sendBtn.setAlpha(0.55f);
         ircClient.sendMessage(targetLogin, text, (ok, error) -> {
-            sendBtn.setEnabled(true);
+            boolean hasSlots = !slots.isEmpty();
+            sendBtn.setEnabled(hasSlots);
+            sendBtn.setAlpha(hasSlots ? 1f : 0.45f);
             Activity act = activityRef.get();
             if (ok) {
                 commentInput.setText("");
@@ -755,14 +776,19 @@ final class MultiStreamDialog {
     }
 
     private void updateTopBarState() {
-        topTitle.setText("マルチ (" + slots.size() + "/" + MAX_SLOTS + ")");
+        topTitle.setText("マルチ " + slots.size() + "/" + MAX_SLOTS);
         boolean lockMode = KizuSettings.MULTI_STREAM_AUDIO_LOCK.get();
-        audioModeBtn.setText(lockMode ? "🔒音声" : "🔊音声");
+        audioModeBtn.setText(lockMode ? "🔒音" : "🔊音");
         audioModeBtn.setTextColor(lockMode ? 0xFFBF94FF : Color.WHITE);
         boolean canAdd = slots.size() < MAX_SLOTS;
         addBtn.setEnabled(canAdd);
         addBtn.setAlpha(canAdd ? 1f : 0.45f);
-        toPipBtn.setVisibility(slots.isEmpty() ? View.GONE : View.VISIBLE);
+        boolean hasSlots = !slots.isEmpty();
+        toPipBtn.setVisibility(hasSlots ? View.VISIBLE : View.GONE);
+        commentInput.setEnabled(hasSlots);
+        commentInput.setAlpha(hasSlots ? 1f : 0.5f);
+        sendBtn.setEnabled(hasSlots);
+        sendBtn.setAlpha(hasSlots ? 1f : 0.45f);
         int variants = layoutVariantCount();
         layoutBtn.setVisibility(variants > 1 ? View.VISIBLE : View.GONE);
         layoutBtn.setText(currentLayoutLabel());
@@ -833,7 +859,7 @@ final class MultiStreamDialog {
 
         // Subtle unobtrusive 1dp hairline divider between slots.
         int div = Math.max(1, TwitchUi.dp(rootFrame.getContext(), 1f));
-        boolean landscape = w > h;
+        boolean landscape = isLandscape();
 
         if (!landscape) {
             layoutPortraitTopPacked(count, w, h, div);
@@ -1072,6 +1098,7 @@ final class MultiStreamDialog {
         final LinearLayout slotHud;
         final TextView titleBadge;
         final TextView speakerBtn;
+        final TextView promoteBtn;
         final MultiStreamPlayer player;
         final Runnable clearAdCoverRunnable = this::clearAdCoverNow;
 
@@ -1153,6 +1180,15 @@ final class MultiStreamDialog {
             });
             slotHud.addView(speakerBtn);
 
+            promoteBtn = slotMiniBtn(c, "↑", v -> {
+                int idx = slots.indexOf(this);
+                if (idx > 0) {
+                    swapToMain(idx);
+                    showHud();
+                }
+            });
+            slotHud.addView(promoteBtn);
+
             TextView qualityBtn = slotMiniBtn(c, "⚙", v -> {
                 showQualityDialog();
                 scheduleHudHide();
@@ -1166,6 +1202,9 @@ final class MultiStreamDialog {
             slotHud.addView(reloadBtn);
 
             TextView removeBtn = slotMiniBtn(c, "✕", v -> removeSlot(this));
+            if (removeBtn.getLayoutParams() instanceof LinearLayout.LayoutParams rlp) {
+                rlp.leftMargin = TwitchUi.dp(c, 9f);
+            }
             slotHud.addView(removeBtn);
 
             FrameLayout.LayoutParams hudLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
@@ -1217,7 +1256,8 @@ final class MultiStreamDialog {
             });
             player.attachTextureView(textureView);
             updateBadge();
-            setFocusedVisual(false);
+            updateBorderVisual(false, false);
+            updateRoleControls(slots.indexOf(this));
             setHudVisible(hudVisible);
         }
 
@@ -1341,13 +1381,29 @@ final class MultiStreamDialog {
             }
         }
 
-        void setFocusedVisual(boolean focused) {
+        void updateBorderVisual(boolean focused, boolean hasAudio) {
             Context c = container.getContext();
-            // Subtle unobtrusive hairline divider when unfocused; thin Twitch purple highlight when focused.
-            int stroke = focused ? Math.max(2, TwitchUi.dp(c, 1.5f)) : Math.max(1, TwitchUi.dp(c, 0.75f));
-            int borderColor = focused ? 0xFF9147FF : 0xFF2E2E35;
+            int stroke;
+            int borderColor;
+            if (focused && hasAudio) {
+                stroke = Math.max(2, TwitchUi.dp(c, 2f));
+                borderColor = 0xFFA970FF;
+            } else if (!focused && hasAudio) {
+                stroke = Math.max(2, TwitchUi.dp(c, 1.75f));
+                borderColor = 0xFF00C85A;
+            } else if (focused) {
+                stroke = Math.max(2, TwitchUi.dp(c, 1.5f));
+                borderColor = 0xFF6E3AC2;
+            } else {
+                stroke = Math.max(1, TwitchUi.dp(c, 0.75f));
+                borderColor = 0xFF2E2E35;
+            }
             container.setPadding(stroke, stroke, stroke, stroke);
             container.setBackground(TwitchUi.roundedRect(Color.BLACK, 0f, stroke, borderColor));
+        }
+
+        void updateRoleControls(int slotIndex) {
+            promoteBtn.setVisibility(slotIndex > 0 ? View.VISIBLE : View.GONE);
         }
 
         void updateBadge() {
@@ -1393,11 +1449,13 @@ final class MultiStreamDialog {
             TextView tv = new TextView(c);
             tv.setText(label);
             tv.setTextColor(Color.WHITE);
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             tv.setTypeface(Typeface.DEFAULT_BOLD);
             tv.setGravity(Gravity.CENTER);
-            tv.setPadding(TwitchUi.dp(c, 6f), TwitchUi.dp(c, 3f), TwitchUi.dp(c, 6f), TwitchUi.dp(c, 3f));
-            tv.setBackground(TwitchUi.roundedRect(0x9926262C, TwitchUi.dp(c, 4f), 0, 0));
+            tv.setMinimumWidth(TwitchUi.dp(c, 30f));
+            tv.setMinimumHeight(TwitchUi.dp(c, 28f));
+            tv.setPadding(TwitchUi.dp(c, 7f), TwitchUi.dp(c, 4.5f), TwitchUi.dp(c, 7f), TwitchUi.dp(c, 4.5f));
+            tv.setBackground(TwitchUi.roundedRect(0xAA26262C, TwitchUi.dp(c, 5f), 0, 0));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
             lp.leftMargin = TwitchUi.dp(c, 4f);
             tv.setLayoutParams(lp);

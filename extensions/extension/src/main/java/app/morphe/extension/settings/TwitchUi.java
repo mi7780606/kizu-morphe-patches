@@ -3,6 +3,7 @@ package app.morphe.extension.settings;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.res.ColorStateList;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -16,25 +17,30 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.preference.Preference;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 
+import java.lang.reflect.Method;
 import java.util.WeakHashMap;
 
 import app.morphe.extension.twitch.emotes.NativeEmotePreview;
@@ -77,15 +83,19 @@ public final class TwitchUi {
         if (dialog == null || context == null || sheetRoot == null) return;
         sheetRoot.setTag(TAG_KIZU_OWN_DIALOG);
         sheetRoot.setBackground(sheetBackground(context, 16f));
+        applyBottomSystemInsetPadding(sheetRoot);
 
         dialog.setOnShowListener(shown -> {
             Window w = dialog.getWindow();
             if (w == null) return;
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
             int bsId = Utils.getResourceId(context, "design_bottom_sheet", "id");
             View bottomSheet = bsId != 0 ? dialog.findViewById(bsId) : null;
             if (bottomSheet != null) {
                 bottomSheet.setBackgroundColor(Color.TRANSPARENT);
+                expandBottomSheetIfPossible(dialog, bottomSheet);
             } else {
                 DisplayMetrics dm = context.getResources().getDisplayMetrics();
                 boolean landscape = dm.widthPixels > dm.heightPixels;
@@ -95,7 +105,99 @@ public final class TwitchUi {
                 w.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
                 w.setWindowAnimations(android.R.style.Animation_InputMethod);
             }
+            sheetRoot.requestApplyInsets();
         });
+    }
+
+    /** Preserves sheetRoot's original bottom padding while adding system navigation bar inset. */
+    public static void applyBottomSystemInsetPadding(View target) {
+        if (target == null) return;
+        final int baseLeft = target.getPaddingLeft();
+        final int baseTop = target.getPaddingTop();
+        final int baseRight = target.getPaddingRight();
+        final int baseBottom = target.getPaddingBottom();
+        target.setOnApplyWindowInsetsListener((v, insets) -> {
+            int bottomInset = 0;
+            if (insets != null) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    bottomInset = insets.getInsets(WindowInsets.Type.systemBars()).bottom;
+                } else {
+                    bottomInset = insets.getSystemWindowInsetBottom();
+                }
+            }
+            v.setPadding(baseLeft, baseTop, baseRight, baseBottom + Math.max(0, bottomInset));
+            return insets;
+        });
+    }
+
+    private static void expandBottomSheetIfPossible(Dialog dialog, View bottomSheet) {
+        try {
+            Object behavior = null;
+            try {
+                Method getBehavior = dialog.getClass().getMethod("getBehavior");
+                behavior = getBehavior.invoke(dialog);
+            } catch (Throwable ignored) {}
+            if (behavior == null && bottomSheet != null) {
+                ViewGroup.LayoutParams lp = bottomSheet.getLayoutParams();
+                if (lp != null) {
+                    try {
+                        Method getBeh = lp.getClass().getMethod("getBehavior");
+                        behavior = getBeh.invoke(lp);
+                    } catch (Throwable ignored) {}
+                }
+            }
+            if (behavior == null) return;
+            try {
+                Method setSkipCollapsed = behavior.getClass().getMethod("setSkipCollapsed", boolean.class);
+                setSkipCollapsed.invoke(behavior, true);
+            } catch (Throwable ignored) {}
+            try {
+                // BottomSheetBehavior.STATE_EXPANDED == 3
+                Method setState = behavior.getClass().getMethod("setState", int.class);
+                setState.invoke(behavior, 3);
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
+    /**
+     * Prevents a ListView inside a BottomSheetDialog from accidentally dragging and dismissing
+     * the sheet when scrolling back toward the top.
+     */
+    public static void enableNestedListScroll(ListView listView) {
+        if (listView == null) return;
+        listView.setNestedScrollingEnabled(true);
+        listView.setOnTouchListener((v, event) -> {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
+                boolean canScroll = listView.getChildCount() > 0
+                        && (listView.canScrollVertically(-1) || listView.canScrollVertically(1));
+                if (canScroll && v.getParent() != null) {
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (v.getParent() != null) {
+                    v.getParent().requestDisallowInterceptTouchEvent(false);
+                }
+            }
+            return false;
+        });
+    }
+
+    public static boolean isActivityAlive(Context context) {
+        Context cur = context;
+        for (int i = 0; i < 10 && cur != null; i++) {
+            if (cur instanceof Activity a) {
+                return !a.isFinishing() && !a.isDestroyed();
+            }
+            if (cur instanceof ContextWrapper cw) {
+                Context next = cw.getBaseContext();
+                if (next == cur) break;
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        return false;
     }
 
     public static GradientDrawable sheetBackground(Context context, float topRadiusDp) {
@@ -238,7 +340,7 @@ public final class TwitchUi {
 
     public static ImageView createCloseButton(Context context, Runnable onClick) {
         ImageView close = new ImageView(context);
-        int box = dp(context, 36f);
+        int box = dp(context, 40f);
         int icon = dp(context, 18f);
         close.setLayoutParams(new LinearLayout.LayoutParams(box, box));
         int pad = (box - icon) / 2;
@@ -385,11 +487,16 @@ public final class TwitchUi {
         Window w = dlg.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             DisplayMetrics dm = context.getResources().getDisplayMetrics();
             int maxWidth = Math.min(dm.widthPixels - dp(context, 32f), dp(context, 400f));
             w.setLayout(maxWidth, WindowManager.LayoutParams.WRAP_CONTENT);
         }
-        dlg.show();
+        if (isActivityAlive(context)) {
+            try {
+                dlg.show();
+            } catch (Throwable ignored) {}
+        }
         return dlg;
     }
 

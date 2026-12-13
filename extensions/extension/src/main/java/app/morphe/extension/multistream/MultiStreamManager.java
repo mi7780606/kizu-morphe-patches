@@ -137,7 +137,7 @@ public final class MultiStreamManager {
             root.addView(multiBtn, b2);
 
             if (pipShowing) {
-                TextView closePipBtn = TwitchUi.createGhostButton(activity, "サブ小窓を閉じる", SettingsUi.dangerColor());
+                TextView closePipBtn = TwitchUi.createGhostButton(activity, "サブ小窓を閉じる", SettingsUi.dangerTextColor(activity));
                 closePipBtn.setOnClickListener(v -> {
                     dlg.dismiss();
                     closePip();
@@ -300,17 +300,26 @@ public final class MultiStreamManager {
         }
     }
 
+    public static void trimMemory() {
+        ChannelPickerSheet.trimMemory();
+    }
+
     public static void onActivityStarted(Activity activity) {
+        if (activePip != null && activePip.belongsTo(activity)) activePip.resume();
+        if (activeDialog != null && activeDialog.belongsTo(activity)) activeDialog.resume();
         AdBypassOverlayPlayer.onActivityStarted(activity);
     }
 
     public static void onActivityPaused(Activity activity) {
-        if (activePip != null && activePip.belongsTo(activity)) activePip.pause();
-        if (activeDialog != null && activeDialog.belongsTo(activity)) activeDialog.pause();
+        // Keep playing in Android Split-Screen / Multi-Window (PAUSED but still STARTED);
+        // only sync Sub-PiP hiding when entering Android System PiP.
+        if (activePip != null && activePip.belongsTo(activity)) activePip.onHostActivityPaused();
         AdBypassOverlayPlayer.onActivityPaused(activity);
     }
 
     public static void onActivityStopped(Activity activity) {
+        if (activePip != null && activePip.belongsTo(activity)) activePip.pause();
+        if (activeDialog != null && activeDialog.belongsTo(activity)) activeDialog.pause();
         AdBypassOverlayPlayer.onActivityStopped(activity);
     }
 

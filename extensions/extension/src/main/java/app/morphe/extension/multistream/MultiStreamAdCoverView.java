@@ -111,6 +111,8 @@ final class MultiStreamAdCoverView extends FrameLayout {
             active = true;
             startTimeMs = now;
             endTimeMs = now + durMs;
+        } else if (remainingSeconds > 0f) {
+            endTimeMs = now + durMs;
         } else {
             endTimeMs = Math.max(endTimeMs, now + durMs);
         }

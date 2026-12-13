@@ -76,6 +76,7 @@ public final class SliderPreference extends Preference {
                 int newValue = setting.min + progress * step;
                 if (newValue == value || !callChangeListener(newValue)) return;
                 value = newValue;
+                setting.save(newValue);
                 persistInt(newValue);
                 // setSummary rebinds the row, so only update the text while dragging.
                 if (summary != null) summary.setText(formatter.format(newValue));

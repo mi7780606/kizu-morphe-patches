@@ -189,7 +189,12 @@ final class MultiStreamPlayer implements TextureView.SurfaceTextureListener {
         refreshQualities();
         try {
             if (index <= 0) {
-                manualQualityChosen = true;
+                manualQualityChosen = false;
+                autoCapApplied = false;
+                if ((targetMaxHeight > 0 || NetworkQualityManager.isEnabled()) && !cachedQualities.isEmpty()) {
+                    applyAutoQualityCap();
+                    return;
+                }
                 if (ivsSetAutoQualityMode != null) {
                     ivsSetAutoQualityMode.invoke(ivsPlayer, Boolean.TRUE);
                 }

@@ -17,6 +17,7 @@ import android.text.TextWatcher;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
@@ -55,7 +56,7 @@ public final class EmoteAutocomplete {
     private static final long DISCOVERY_TIMEOUT_MS = 30_000L;
     private static final long DISCOVERY_RETRY_DELAY_MS = 300L;
     private static final long DISCOVERY_SCAN_THROTTLE_MS = 100L;
-    private static final long STRIP_TIMEOUT_MS = 4_000L;
+    private static final long STRIP_TIMEOUT_MS = 8_000L;
 
     private static final Set<EditText> WIRED =
             Collections.newSetFromMap(new WeakHashMap<>());
@@ -106,10 +107,16 @@ public final class EmoteAutocomplete {
                     @Override public void onActivityResumed(Activity activity) {
                         discoverActivity(activity, "resumed");
                     }
-                    @Override public void onActivityPaused(Activity activity) {}
-                    @Override public void onActivityStopped(Activity activity) {}
+                    @Override public void onActivityPaused(Activity activity) {
+                        dismissForActivity(activity);
+                    }
+                    @Override public void onActivityStopped(Activity activity) {
+                        dismissForActivity(activity);
+                    }
                     @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
-                    @Override public void onActivityDestroyed(Activity activity) {}
+                    @Override public void onActivityDestroyed(Activity activity) {
+                        dismissForActivity(activity);
+                    }
                 });
                 Log.i(TAG, "Registered early Activity lifecycle discovery");
             }
@@ -222,6 +229,18 @@ public final class EmoteAutocomplete {
                 STATES.remove(reference);
             } else {
                 state.postRefresh();
+            }
+        }
+    }
+
+    private static void dismissForActivity(Activity activity) {
+        if (activity == null) return;
+        for (WeakReference<InputState> reference : STATES) {
+            InputState state = reference.get();
+            if (state == null) {
+                STATES.remove(reference);
+            } else if (state.belongsToActivity(activity)) {
+                state.dismissImmediately();
             }
         }
     }
@@ -422,6 +441,18 @@ public final class EmoteAutocomplete {
             }
         }
 
+        boolean belongsToActivity(Activity target) {
+            EditText input = inputReference.get();
+            if (input == null) return false;
+            Activity owner = Utils.findActivity(input.getContext());
+            return owner == null || owner == target;
+        }
+
+        void dismissImmediately() {
+            handler.removeCallbacks(autoDismiss);
+            hidePopup();
+        }
+
         private void scheduleDismiss() {
             handler.removeCallbacks(autoDismiss);
             handler.postDelayed(autoDismiss, STRIP_TIMEOUT_MS);
@@ -508,6 +539,15 @@ public final class EmoteAutocomplete {
                 stripScroll = new HorizontalScrollView(context);
                 stripScroll.setHorizontalScrollBarEnabled(false);
                 stripScroll.setFillViewport(false);
+                stripScroll.setOnTouchListener((v, event) -> {
+                    int action = event.getActionMasked();
+                    if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
+                        handler.removeCallbacks(autoDismiss);
+                    } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                        scheduleDismiss();
+                    }
+                    return false;
+                });
                 stripScroll.addView(stripRow, new HorizontalScrollView.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 stripWrapper.addView(stripScroll, new LinearLayout.LayoutParams(
@@ -527,6 +567,7 @@ public final class EmoteAutocomplete {
                     stripBorder.setBackgroundColor(SettingsUi.borderColor(context));
                 }
                 clearStripRow();
+                stripScroll.scrollTo(0, 0);
             }
 
             int chipFill = SettingsUi.alternateBackgroundColor(context);

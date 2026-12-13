@@ -42,7 +42,7 @@ import app.morphe.extension.settings.TwitchUi;
 public final class AdBypassOverlayPlayer {
     private static final String TAG = "KizuAdBypassPlayer";
     private static final String VIEW_TAG = "kizu_ad_bypass_player";
-    private static final long RETRY_DELAY_MS = 4000L;
+    private static final long[] RETRY_DELAYS_MS = {4000L, 8000L, 14000L, 22000L};
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static ActiveOverlay active;
@@ -55,6 +55,12 @@ public final class AdBypassOverlayPlayer {
      */
     public static void start(ViewGroup playerContainer, View adBlockView,
                              Object nativePlayer, String rawChannelLogin) {
+        start(playerContainer, adBlockView, nativePlayer, rawChannelLogin,
+                BlockAdsPatch.isPlayerMuted(nativePlayer));
+    }
+
+    public static void start(ViewGroup playerContainer, View adBlockView,
+                             Object nativePlayer, String rawChannelLogin, boolean initiallyMuted) {
         if (playerContainer == null || rawChannelLogin == null) return;
         if (!Settings.BLOCK_ADS.get() || !Settings.ADS_BYPASS_OVERLAY_PLAYER.get()) return;
         if (MultiStreamManager.isMultiModeActive()
@@ -76,7 +82,8 @@ public final class AdBypassOverlayPlayer {
         Activity activity = Utils.findActivity(playerContainer.getContext());
         if (activity != null && (activity.isFinishing() || activity.isDestroyed())) return;
 
-        ActiveOverlay next = new ActiveOverlay(playerContainer, adBlockView, nativePlayer, activity, login);
+        ActiveOverlay next = new ActiveOverlay(
+                playerContainer, adBlockView, nativePlayer, activity, login, initiallyMuted);
         active = next;
         next.attachAndStart();
     }
@@ -234,17 +241,18 @@ public final class AdBypassOverlayPlayer {
         private boolean adCovered;
         private boolean userMuted;
         private boolean userPausedInPip;
-        private boolean retryScheduled;
+        private int retryCount;
         private boolean pausedByLifecycle;
         private boolean released;
 
         ActiveOverlay(ViewGroup container, View adBlockView, Object nativePlayer,
-                      Activity activity, String channelLogin) {
+                      Activity activity, String channelLogin, boolean initiallyMuted) {
             this.containerRef = new WeakReference<>(container);
             this.adBlockViewRef = new WeakReference<>(adBlockView);
             this.nativePlayerRef = new WeakReference<>(nativePlayer);
             this.activityRef = new WeakReference<>(activity);
             this.channelLogin = channelLogin;
+            this.userMuted = initiallyMuted;
 
             Context c = container.getContext();
             this.miniPlayerLayoutId = Utils.getResourceId(c, "draggable_layout", "id");
@@ -270,20 +278,22 @@ public final class AdBypassOverlayPlayer {
             videoBox.addView(textureView, new FrameLayout.LayoutParams(-1, -1));
             rootView.addView(videoBox, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
 
-            // Emoji-only indicator + mute toggle in top-left corner (hidden automatically in mini-player/PiP).
+            // Emoji-only indicator + mute toggle (hidden until streamRevealed & hidden in mini-player/PiP).
             statusChip = new LinearLayout(c);
             statusChip.setOrientation(LinearLayout.HORIZONTAL);
             statusChip.setGravity(Gravity.CENTER);
-            statusChip.setPadding(TwitchUi.dp(c, 7f), TwitchUi.dp(c, 3.5f),
-                    TwitchUi.dp(c, 7f), TwitchUi.dp(c, 3.5f));
-            statusChip.setBackground(TwitchUi.roundedRect(0xAA18181B, TwitchUi.dp(c, 12f),
+            statusChip.setMinimumHeight(TwitchUi.dp(c, 30f));
+            statusChip.setPadding(TwitchUi.dp(c, 9f), TwitchUi.dp(c, 4.5f),
+                    TwitchUi.dp(c, 9f), TwitchUi.dp(c, 4.5f));
+            statusChip.setBackground(TwitchUi.roundedRect(0xBB18181B, TwitchUi.dp(c, 14f),
                     Math.max(1, TwitchUi.dp(c, 0.75f)), 0x669147FF));
-            statusChip.setClickable(true);
-            statusChip.setFocusable(true);
+            statusChip.setClickable(false);
+            statusChip.setFocusable(false);
+            statusChip.setVisibility(View.GONE);
             statusChip.setOnClickListener(v -> toggleUserMute());
 
             emojiBadge = new TextView(c);
-            emojiBadge.setText("🛡 🔊");
+            emojiBadge.setText(userMuted ? "🛡 🔇" : "🛡 🔊");
             emojiBadge.setTextColor(Color.WHITE);
             emojiBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
             emojiBadge.setTypeface(Typeface.DEFAULT_BOLD);
@@ -291,7 +301,7 @@ public final class AdBypassOverlayPlayer {
             statusChip.addView(emojiBadge);
 
             FrameLayout.LayoutParams chipLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-            chipLp.setMargins(TwitchUi.dp(c, 10f), TwitchUi.dp(c, 10f), 0, 0);
+            chipLp.setMargins(TwitchUi.dp(c, 52f), TwitchUi.dp(c, 10f), 0, 0);
             rootView.addView(statusChip, chipLp);
 
             rootView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
@@ -432,6 +442,7 @@ public final class AdBypassOverlayPlayer {
 
         private void onPlaybackReady() {
             if (released || adCovered) return;
+            retryCount = 0;
             streamRevealed = true;
             if (!pausedByLifecycle && !userPausedInPip) {
                 player.setAdMuted(false);
@@ -442,6 +453,7 @@ public final class AdBypassOverlayPlayer {
             }
             setAdBlockCoverVisible(false);
             updateMuteChip();
+            syncChipVisibility();
         }
 
         private void onPlaybackFailed(String reason) {
@@ -464,6 +476,7 @@ public final class AdBypassOverlayPlayer {
                         player.setMuted(userMuted);
                     }
                     setAdBlockCoverVisible(false);
+                    syncChipVisibility();
                 }
             }
         }
@@ -472,6 +485,7 @@ public final class AdBypassOverlayPlayer {
             streamRevealed = false;
             player.setMuted(true);
             setAdBlockCoverVisible(true);
+            syncChipVisibility();
         }
 
         private void setAdBlockCoverVisible(boolean visible) {
@@ -485,10 +499,10 @@ public final class AdBypassOverlayPlayer {
         }
 
         private void scheduleOneRetry() {
-            if (released || retryScheduled) return;
-            retryScheduled = true;
+            if (released || retryCount >= RETRY_DELAYS_MS.length) return;
+            long delay = RETRY_DELAYS_MS[retryCount++];
             MAIN.removeCallbacks(retryRunnable);
-            MAIN.postDelayed(retryRunnable, RETRY_DELAY_MS);
+            MAIN.postDelayed(retryRunnable, delay);
         }
 
         private void toggleUserMute() {
@@ -539,9 +553,22 @@ public final class AdBypassOverlayPlayer {
                 lp.gravity = Gravity.CENTER;
                 videoBox.setLayoutParams(lp);
             }
-            boolean hideChip = isMiniPlayerOrPip(containerRef.get(), containerW, containerH);
-            statusChip.setVisibility(hideChip ? View.GONE : View.VISIBLE);
-            statusChip.setClickable(!hideChip);
+            syncChipVisibility(containerW, containerH);
+        }
+
+        private void syncChipVisibility() {
+            ViewGroup container = containerRef.get();
+            int w = container != null ? container.getWidth() : rootView.getWidth();
+            int h = container != null ? container.getHeight() : rootView.getHeight();
+            syncChipVisibility(w, h);
+        }
+
+        private void syncChipVisibility(int containerW, int containerH) {
+            boolean showChip = streamRevealed
+                    && !adCovered
+                    && !isMiniPlayerOrPip(containerRef.get(), containerW, containerH);
+            statusChip.setVisibility(showChip ? View.VISIBLE : View.GONE);
+            statusChip.setClickable(showChip);
         }
 
         void toggleUserPauseInPip() {
