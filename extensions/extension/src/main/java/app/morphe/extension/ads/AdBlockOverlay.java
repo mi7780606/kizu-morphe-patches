@@ -204,7 +204,7 @@ final class AdBlockOverlay {
         card.addView(icon, iconLp);
 
         TextView title = new TextView(context);
-        title.setText("広告をブロック中");
+        title.setText("Ad blocked");
         title.setTextColor(TEXT_PRIMARY);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -302,8 +302,8 @@ final class AdBlockOverlay {
             lastDisplayedSeconds = seconds;
             if (remaining != null) {
                 remaining.setText(seconds > 0
-                        ? "あと " + seconds + " 秒で再開"
-                        : "まもなく再開");
+                        ? "The stream resumes in " + seconds + " s"
+                        : "The stream resumes soon");
             }
             if (progressFill != null && progressTrackWidth > 0) {
                 long total = Math.max(1000L, endTime - startTime);

@@ -301,7 +301,7 @@ public final class AdBypassOverlayPlayer {
             statusChip.addView(emojiBadge);
 
             FrameLayout.LayoutParams chipLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-            chipLp.setMargins(TwitchUi.dp(c, 52f), TwitchUi.dp(c, 10f), 0, 0);
+            chipLp.setMargins(TwitchUi.dp(c, 10f), TwitchUi.dp(c, 10f), 0, 0);
             rootView.addView(statusChip, chipLp);
 
             rootView.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
