@@ -210,15 +210,15 @@ public final class EmotePickerRuntime {
     }
 
     private static final class GifTabHider implements View.OnAttachStateChangeListener, ViewTreeObserver.OnPreDrawListener {
-        private static final int MAX_ANCESTOR_DEPTH = 6;
-        private static final int MAX_SEARCH_ATTEMPTS = 12;
+        private static final int MAX_ANCESTOR_DEPTH = 12;
+        private static final long SEARCH_THROTTLE_MS = 250L;
 
         private final WeakReference<View> pickerRef;
         private final List<WeakReference<View>> hiddenViews = new ArrayList<>();
         private boolean preDrawAttached;
         private boolean heightExpanded;
         private boolean detached;
-        private int searchAttempts;
+        private long lastSearchAtMs;
 
         GifTabHider(View pickerView) {
             this.pickerRef = new WeakReference<>(pickerView);
@@ -249,7 +249,11 @@ public final class EmotePickerRuntime {
             picker.postDelayed(() -> {
                 View p = pickerRef.get();
                 if (p != null && !detached) tryHide(p);
-            }, 120L);
+            }, 150L);
+            picker.postDelayed(() -> {
+                View p = pickerRef.get();
+                if (p != null && !detached) tryHide(p);
+            }, 450L);
         }
 
         void detach() {
@@ -280,9 +284,12 @@ public final class EmotePickerRuntime {
             if (picker == null || detached) return true;
             if (!hiddenViews.isEmpty()) {
                 enforceHidden();
-            } else if (searchAttempts < MAX_SEARCH_ATTEMPTS) {
-                searchAttempts++;
-                tryHide(picker);
+            } else if (picker.isShown()) {
+                long now = android.os.SystemClock.uptimeMillis();
+                if (now - lastSearchAtMs >= SEARCH_THROTTLE_MS) {
+                    lastSearchAtMs = now;
+                    tryHide(picker);
+                }
             }
             return true;
         }
@@ -352,11 +359,15 @@ public final class EmotePickerRuntime {
             disableViewPagerSwipe(picker, match.commonAncestor);
             match.commonAncestor.requestLayout();
             picker.requestLayout();
-            Log.i(TAG, "Hidden Emote/GIF tab bar (freedHeight=" + freedHeight + "px)");
+            Log.i(TAG, "Hidden Emote/GIF tab bar via " + match.strategy
+                    + " (" + match.target.getClass().getSimpleName()
+                    + ", id=" + resourceEntryName(match.target)
+                    + ", freedHeight=" + freedHeight + "px)");
         }
 
         private void expandPickerForFreedSpace(View picker, ViewGroup commonAncestor, View pickerBranch, int freedHeight) {
-            if (commonAncestor instanceof FrameLayout
+            if (pickerBranch != null
+                    && commonAncestor instanceof FrameLayout
                     && pickerBranch.getLayoutParams() instanceof ViewGroup.MarginLayoutParams mlp) {
                 int minMargin = Math.round(28f * picker.getResources().getDisplayMetrics().density);
                 if (mlp.topMargin >= minMargin) {
@@ -367,12 +378,14 @@ public final class EmotePickerRuntime {
                 }
             }
             if (heightExpanded || freedHeight <= 0) return;
-            ViewGroup.LayoutParams branchLp = pickerBranch.getLayoutParams();
-            if (branchLp != null && branchLp.height > 0) {
-                branchLp.height += freedHeight;
-                pickerBranch.setLayoutParams(branchLp);
-                heightExpanded = true;
-                return;
+            if (pickerBranch != null) {
+                ViewGroup.LayoutParams branchLp = pickerBranch.getLayoutParams();
+                if (branchLp != null && branchLp.height > 0) {
+                    branchLp.height += freedHeight;
+                    pickerBranch.setLayoutParams(branchLp);
+                    heightExpanded = true;
+                    return;
+                }
             }
             ViewGroup.LayoutParams pickerLp = picker.getLayoutParams();
             if (picker != pickerBranch && pickerLp != null && pickerLp.height > 0) {
@@ -439,6 +452,7 @@ public final class EmotePickerRuntime {
         }
 
         private static boolean isAncestor(ViewGroup candidate, View descendant) {
+            if (candidate == descendant) return true;
             ViewParent vp = descendant.getParent();
             while (vp != null) {
                 if (vp == candidate) return true;
@@ -448,24 +462,41 @@ public final class EmotePickerRuntime {
         }
 
         private static Match findGifTabBar(View picker) {
-            Match pass1 = scanAncestors(picker, true);
-            if (pass1 != null) return pass1;
-            return scanAncestors(picker, false);
+            Match m = scanSelfAndAncestors(picker, 1);
+            if (m != null) return m;
+            m = scanSelfAndAncestors(picker, 2);
+            if (m != null) return m;
+            return scanSelfAndAncestors(picker, 3);
         }
 
-        private static Match scanAncestors(View picker, boolean textPass) {
+        /**
+         * mode 1: Text ("GIF"/"GIFs") or TabLayout
+         * mode 2: Resource entry name
+         * mode 3: ComposeView / custom segmented bar positioned directly above the emote picker
+         */
+        private static Match scanSelfAndAncestors(View picker, int mode) {
+            if (picker instanceof ViewGroup selfGroup) {
+                View contentAnchor = findFirstRecyclerView(selfGroup);
+                for (int i = 0; i < selfGroup.getChildCount(); i++) {
+                    View child = selfGroup.getChildAt(i);
+                    if (child == contentAnchor || isRecyclerView(child) || containsBottomBar(child)) continue;
+                    View found = matchSubtree(child, contentAnchor != null ? contentAnchor : picker, mode);
+                    if (found != null) {
+                        return new Match(selfGroup, contentAnchor, found, "self-mode" + mode);
+                    }
+                }
+            }
+
             View branch = picker;
             ViewParent vp = picker.getParent();
             for (int depth = 0; depth < MAX_ANCESTOR_DEPTH && vp instanceof ViewGroup parent; depth++) {
                 if (parent.getId() == android.R.id.content) break;
                 for (int i = 0; i < parent.getChildCount(); i++) {
                     View sibling = parent.getChildAt(i);
-                    if (sibling == branch || hasEditText(sibling)) continue;
-                    View found = textPass
-                            ? findByGifTextOrTabLayout(sibling)
-                            : findByGifTabResourceId(sibling);
+                    if (sibling == branch) continue;
+                    View found = matchSubtree(sibling, branch, mode);
                     if (found != null) {
-                        return new Match(parent, branch, found);
+                        return new Match(parent, branch, found, "depth" + depth + "-mode" + mode);
                     }
                 }
                 branch = parent;
@@ -474,18 +505,26 @@ public final class EmotePickerRuntime {
             return null;
         }
 
+        private static View matchSubtree(View node, View pickerAnchor, int mode) {
+            if (node == null || node.getVisibility() == View.GONE) return null;
+            if (mode == 1) return findByGifTextOrTabLayout(node);
+            if (mode == 2) return findByGifTabResourceId(node);
+            return findByComposeOrGeometry(node, pickerAnchor);
+        }
+
         private static View findByGifTextOrTabLayout(View node) {
             if (node instanceof ViewGroup vg) {
                 for (int i = 0; i < vg.getChildCount(); i++) {
                     View deeper = findByGifTextOrTabLayout(vg.getChildAt(i));
                     if (deeper != null) return deeper;
                 }
+                if (hasEditText(vg) || hasRecyclerView(vg)) return null;
                 String cls = vg.getClass().getName();
                 if (cls.endsWith(".TabLayout") || cls.endsWith("$TabLayout")) {
                     return vg;
                 }
                 List<String> texts = new ArrayList<>(6);
-                if (collectNonEmptyTexts(vg, texts, 6) && texts.size() >= 2 && texts.size() <= 4) {
+                if (collectNonEmptyLabels(vg, texts, 6) && texts.size() >= 2 && texts.size() <= 4) {
                     for (String t : texts) {
                         if ("gif".equalsIgnoreCase(t) || "gifs".equalsIgnoreCase(t)) {
                             return vg;
@@ -496,7 +535,7 @@ public final class EmotePickerRuntime {
             return null;
         }
 
-        private static boolean collectNonEmptyTexts(View node, List<String> out, int limit) {
+        private static boolean collectNonEmptyLabels(View node, List<String> out, int limit) {
             if (node instanceof TextView tv) {
                 CharSequence cs = tv.getText();
                 if (cs != null) {
@@ -508,9 +547,17 @@ public final class EmotePickerRuntime {
                 }
                 return true;
             }
+            CharSequence desc = node.getContentDescription();
+            if (desc != null) {
+                String s = desc.toString().trim();
+                if ("gif".equalsIgnoreCase(s) || "gifs".equalsIgnoreCase(s)) {
+                    out.add(s);
+                    if (out.size() > limit) return false;
+                }
+            }
             if (node instanceof ViewGroup vg) {
                 for (int i = 0; i < vg.getChildCount(); i++) {
-                    if (!collectNonEmptyTexts(vg.getChildAt(i), out, limit)) return false;
+                    if (!collectNonEmptyLabels(vg.getChildAt(i), out, limit)) return false;
                 }
             }
             return true;
@@ -523,8 +570,49 @@ public final class EmotePickerRuntime {
                     if (deeper != null) return deeper;
                 }
             }
+            if (hasEditText(node) || hasRecyclerView(node)) return null;
             String name = resourceEntryName(node);
             if (name != null && isGifTabEntryName(name)) {
+                return node;
+            }
+            return null;
+        }
+
+        private static View findByComposeOrGeometry(View node, View pickerAnchor) {
+            String cls = node.getClass().getName();
+            boolean isOuterCompose = cls.endsWith(".ComposeView") || cls.endsWith("$ComposeView");
+            if (!isOuterCompose && node instanceof ViewGroup vg) {
+                for (int i = 0; i < vg.getChildCount(); i++) {
+                    View deeper = findByComposeOrGeometry(vg.getChildAt(i), pickerAnchor);
+                    if (deeper != null) return deeper;
+                }
+            }
+            if (hasEditText(node) || hasRecyclerView(node)) return null;
+            boolean candidateClass = isOuterCompose
+                    || cls.contains("ComposeView")
+                    || cls.contains("Segmented")
+                    || cls.contains("TabLayout")
+                    || cls.contains("TabBar")
+                    || cls.contains("TabStrip");
+            if (!candidateClass) return null;
+
+            int w = node.getWidth();
+            int h = node.getHeight();
+            int anchorW = pickerAnchor.getWidth();
+            if (w <= 0 || h <= 0 || anchorW <= 0) return null;
+            float d = node.getResources().getDisplayMetrics().density;
+            int minH = Math.round(28f * d);
+            int maxH = Math.round(96f * d);
+            if (h < minH || h > maxH || w < anchorW * 0.6f) return null;
+
+            int[] nodeLoc = new int[2];
+            int[] anchorLoc = new int[2];
+            node.getLocationOnScreen(nodeLoc);
+            pickerAnchor.getLocationOnScreen(anchorLoc);
+            int nodeBottom = nodeLoc[1] + h;
+            int anchorTop = anchorLoc[1];
+            int gap = anchorTop - nodeBottom;
+            if (gap >= -Math.round(8f * d) && gap <= Math.round(24f * d)) {
                 return node;
             }
             return null;
@@ -536,16 +624,18 @@ public final class EmotePickerRuntime {
                     || lowerName.contains("recycler") || lowerName.contains("pager")
                     || lowerName.contains("fragment") || lowerName.contains("content")
                     || lowerName.contains("root") || lowerName.contains("tray_container")
-                    || lowerName.contains("picker_container")) {
+                    || lowerName.contains("picker_container") || lowerName.contains("bottom_bar")
+                    || lowerName.contains("delete_emote") || lowerName.contains("all_emotes")) {
                 return false;
             }
             if (lowerName.contains("segmented")) return true;
             if (lowerName.contains("gif") && (lowerName.contains("tab") || lowerName.contains("toggle")
                     || lowerName.contains("switch") || lowerName.contains("selector")
-                    || lowerName.contains("emote"))) {
+                    || lowerName.contains("emote") || lowerName.contains("picker"))) {
                 return true;
             }
-            return (lowerName.contains("emote") || lowerName.contains("picker") || lowerName.contains("tray"))
+            return (lowerName.contains("emote") || lowerName.contains("picker")
+                    || lowerName.contains("tray") || lowerName.contains("media"))
                     && lowerName.contains("tab");
         }
 
@@ -557,6 +647,33 @@ public final class EmotePickerRuntime {
             } catch (Throwable ignored) {
                 return null;
             }
+        }
+
+        private static boolean isRecyclerView(View v) {
+            return v != null && v.getClass().getName().endsWith("RecyclerView");
+        }
+
+        private static View findFirstRecyclerView(ViewGroup root) {
+            for (int i = 0; i < root.getChildCount(); i++) {
+                View c = root.getChildAt(i);
+                if (isRecyclerView(c)) return c;
+            }
+            return null;
+        }
+
+        private static boolean hasRecyclerView(View node) {
+            if (isRecyclerView(node)) return true;
+            if (node instanceof ViewGroup vg) {
+                for (int i = 0; i < vg.getChildCount(); i++) {
+                    if (hasRecyclerView(vg.getChildAt(i))) return true;
+                }
+            }
+            return false;
+        }
+
+        private static boolean containsBottomBar(View node) {
+            int footerId = EmotePickerBridge.footerId();
+            return footerId != 0 && node.findViewById(footerId) != null;
         }
 
         private static boolean hasEditText(View node) {
@@ -573,11 +690,13 @@ public final class EmotePickerRuntime {
             final ViewGroup commonAncestor;
             final View pickerBranch;
             final View target;
+            final String strategy;
 
-            Match(ViewGroup commonAncestor, View pickerBranch, View target) {
+            Match(ViewGroup commonAncestor, View pickerBranch, View target, String strategy) {
                 this.commonAncestor = commonAncestor;
                 this.pickerBranch = pickerBranch;
                 this.target = target;
+                this.strategy = strategy;
             }
         }
     }
