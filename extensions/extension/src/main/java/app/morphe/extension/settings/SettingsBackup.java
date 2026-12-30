@@ -75,7 +75,8 @@ public final class SettingsBackup {
             fragment.startActivityForResult(intent, REQUEST_EXPORT);
         } catch (Exception ex) {
             Utils.logError("Settings export: picker failed", ex);
-            toast(fragment.getActivity(), "ファイル保存画面を開けませんでした");
+            toast(fragment.getActivity(), SettingsUi.tr(fragment.getActivity(),
+                    "ファイル保存画面を開けませんでした", "Could not open file saver"));
         }
     }
 
@@ -89,7 +90,8 @@ public final class SettingsBackup {
             fragment.startActivityForResult(intent, REQUEST_IMPORT);
         } catch (Exception ex) {
             Utils.logError("Settings import: picker failed", ex);
-            toast(fragment.getActivity(), "ファイル選択画面を開けませんでした");
+            toast(fragment.getActivity(), SettingsUi.tr(fragment.getActivity(),
+                    "ファイル選択画面を開けませんでした", "Could not open file picker"));
         }
     }
 
@@ -157,10 +159,13 @@ public final class SettingsBackup {
                 if (out == null) throw new IllegalStateException("no output stream");
                 out.write(bytes);
             }
-            toast(activity, "設定をエクスポートしました（" + values.length() + "件）");
+            toast(activity, SettingsUi.tr(activity,
+                    "設定をエクスポートしました（" + values.length() + "件）",
+                    "Exported settings (" + values.length() + " items)"));
         } catch (Exception ex) {
             Utils.logError("Settings export failed", ex);
-            toast(activity, "エクスポートに失敗しました");
+            toast(activity, SettingsUi.tr(activity,
+                    "エクスポートに失敗しました", "Failed to export settings"));
         }
     }
 
@@ -170,19 +175,22 @@ public final class SettingsBackup {
             values = readValues(activity, uri);
         } catch (Exception ex) {
             Utils.logError("Settings import: read failed", ex);
-            toast(activity, "設定ファイルを読み込めませんでした");
+            toast(activity, SettingsUi.tr(activity,
+                    "設定ファイルを読み込めませんでした", "Could not read settings file"));
             return;
         }
         final JSONObject finalValues = values;
         TextView msg = new TextView(activity);
-        msg.setText(values.length() + "件の設定を読み込みます。今の設定は上書きされます。");
+        msg.setText(SettingsUi.tr(activity,
+                values.length() + "件の設定を読み込みます。今の設定は上書きされます。",
+                "Import " + values.length() + " settings? Current settings will be overwritten."));
         msg.setTextColor(SettingsUi.secondaryTextColor(activity));
         msg.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         TwitchUi.showThemedDialog(
                 activity,
-                "設定をインポート",
+                SettingsUi.tr(activity, "設定をインポート", "Import settings"),
                 msg,
-                "インポート",
+                SettingsUi.tr(activity, "インポート", "Import"),
                 () -> apply(activity, finalValues),
                 null,
                 null,
@@ -432,10 +440,13 @@ public final class SettingsBackup {
             try { app.morphe.extension.player.NetworkQualityManager.onSettingsChanged(); } catch (Throwable ignored) {}
             try { PrivacySupport.beforeCrashReport(); } catch (Throwable ignored) {}
             refreshVisiblePreferenceScreen(activity);
-            toast(activity, "設定をインポートしました（" + count + "件）");
+            toast(activity, SettingsUi.tr(activity,
+                    "設定をインポートしました（" + count + "件）",
+                    "Imported settings (" + count + " items)"));
         } catch (Exception ex) {
             Utils.logError("Settings import: apply failed", ex);
-            toast(activity, "インポートに失敗しました");
+            toast(activity, SettingsUi.tr(activity,
+                    "インポートに失敗しました", "Failed to import settings"));
         }
     }
 

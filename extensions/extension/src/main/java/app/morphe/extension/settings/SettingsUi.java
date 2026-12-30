@@ -70,6 +70,33 @@ public final class SettingsUi {
 
     private SettingsUi() {}
 
+    public static boolean isJapanese() {
+        return "ja".equalsIgnoreCase(java.util.Locale.getDefault().getLanguage());
+    }
+
+    public static boolean isJapanese(Context context) {
+        if (context != null) {
+            try {
+                android.content.res.Configuration cfg = context.getResources().getConfiguration();
+                java.util.Locale locale = android.os.Build.VERSION.SDK_INT >= 24
+                        ? cfg.getLocales().get(0)
+                        : cfg.locale;
+                if (locale != null) {
+                    return "ja".equalsIgnoreCase(locale.getLanguage());
+                }
+            } catch (Throwable ignored) {}
+        }
+        return isJapanese();
+    }
+
+    public static String tr(String ja, String en) {
+        return isJapanese() ? ja : en;
+    }
+
+    public static String tr(Context context, String ja, String en) {
+        return isJapanese(context) ? ja : en;
+    }
+
     public static void invalidateThemeCache() {
         cachedDark = null;
         colorsInitialized = false;

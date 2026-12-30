@@ -47,10 +47,10 @@ public final class DanmakuFonts {
     private static final int MAX_AXIS_COUNT = 64;
 
     private static final String[][] FAMILIES = {
-            {"", "システム標準"},
-            {"sans-serif", "ゴシック体（Sans serif）"},
-            {"serif", "明朝体（Serif）"},
-            {"monospace", "等幅（Monospace）"},
+            {"", "システム標準", "System default"},
+            {"sans-serif", "ゴシック体（Sans serif）", "Sans serif"},
+            {"serif", "明朝体（Serif）", "Serif"},
+            {"monospace", "等幅（Monospace）", "Monospace"},
     };
 
     public static final class Choice {
@@ -200,8 +200,9 @@ public final class DanmakuFonts {
      * fonts first.
      */
     public static List<Choice> choices(Context context) {
+        boolean ja = app.morphe.extension.settings.SettingsUi.isJapanese(context);
         List<Choice> choices = new ArrayList<>();
-        for (String[] family : FAMILIES) choices.add(new Choice(family[0], family[1]));
+        for (String[] family : FAMILIES) choices.add(new Choice(family[0], ja ? family[1] : family[2]));
 
         File[] imported = importDir(context).listFiles();
         if (imported != null) {
@@ -212,7 +213,7 @@ public final class DanmakuFonts {
                 String fname = file.getName();
                 if (!file.isFile() || fname.startsWith(".") || fname.endsWith(".tmp")) continue;
                 choices.add(new Choice(FILE_PREFIX + file.getAbsolutePath() + "#0",
-                        "読み込み済み: " + stripExtension(fname)));
+                        (ja ? "読み込み済み: " : "Imported: ") + stripExtension(fname)));
             }
         }
 
@@ -279,8 +280,9 @@ public final class DanmakuFonts {
      * @return A short name for the font setting, for the settings screen.
      */
     public static String label(String value) {
+        boolean ja = app.morphe.extension.settings.SettingsUi.isJapanese();
         for (String[] family : FAMILIES) {
-            if (family[0].equals(value)) return family[1];
+            if (family[0].equals(value)) return ja ? family[1] : family[2];
         }
         if (value.startsWith(FILE_PREFIX)) {
             String path = value.substring(FILE_PREFIX.length());

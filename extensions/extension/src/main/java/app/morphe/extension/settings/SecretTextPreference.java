@@ -29,8 +29,8 @@ public final class SecretTextPreference extends Preference {
         Context context = getContext();
         String current = setting.get();
         String hintText = (current == null || current.isEmpty())
-                ? "APIキーを入力"
-                : "新しいAPIキーを入力（空欄で変更なし）";
+                ? SettingsUi.tr(context, "APIキーを入力", "Enter API key")
+                : SettingsUi.tr(context, "新しいAPIキーを入力（空欄で変更なし）", "Enter new API key (leave blank to keep)");
         EditText text = TwitchUi.createPillInput(context, hintText);
         text.setSingleLine(true);
         text.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
@@ -47,7 +47,7 @@ public final class SecretTextPreference extends Preference {
                     String value = text.getText().toString().trim();
                     if (!value.isEmpty()) setValue(value);
                 },
-                "クリア",
+                SettingsUi.tr(context, "クリア", "Clear"),
                 () -> setValue(""),
                 context.getString(android.R.string.cancel));
     }
@@ -61,6 +61,11 @@ public final class SecretTextPreference extends Preference {
     }
 
     private void updateSummary(String value) {
-        setSummary(value.isEmpty() ? "未設定" : "設定済み（" + value.length() + "文字）");
+        Context context = getContext();
+        setSummary(value.isEmpty()
+                ? SettingsUi.tr(context, "未設定", "Not set")
+                : SettingsUi.tr(context,
+                        "設定済み（" + value.length() + "文字）",
+                        "Set (" + value.length() + " chars)"));
     }
 }

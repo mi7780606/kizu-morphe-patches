@@ -112,7 +112,7 @@ public final class ColorPreference extends Preference {
         header.setGravity(Gravity.CENTER_VERTICAL);
         TextView titleTv = new TextView(context);
         CharSequence rawTitle = getTitle();
-        titleTv.setText(rawTitle == null ? "色の選択" : rawTitle);
+        titleTv.setText(rawTitle == null ? SettingsUi.tr(context, "色の選択", "Pick color") : rawTitle);
         titleTv.setTextColor(SettingsUi.primaryTextColor(context));
         titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
         titleTv.setTypeface(Typeface.DEFAULT_BOLD);
@@ -127,7 +127,8 @@ public final class ColorPreference extends Preference {
         hp.bottomMargin = SettingsUi.dp(context, 12);
         card.addView(header, hp);
 
-        EditText hex = TwitchUi.createPillInput(context, "#AARRGGBB または #RRGGBB");
+        EditText hex = TwitchUi.createPillInput(context,
+                SettingsUi.tr(context, "#AARRGGBB または #RRGGBB", "#AARRGGBB or #RRGGBB"));
         hex.setSingleLine(true);
         hex.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 | InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS);
@@ -183,7 +184,8 @@ public final class ColorPreference extends Preference {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ap.topMargin = SettingsUi.dp(context, 14);
 
-        TextView resetBtn = TwitchUi.createGhostButton(context, "デフォルト", SettingsUi.secondaryTextColor(context));
+        TextView resetBtn = TwitchUi.createGhostButton(
+                context, SettingsUi.tr(context, "デフォルト", "Default"), SettingsUi.secondaryTextColor(context));
         resetBtn.setOnClickListener(v -> {
             setValue(setting.defaultValue);
             dlg.dismiss();
@@ -201,7 +203,10 @@ public final class ColorPreference extends Preference {
         okBtn.setOnClickListener(v -> {
             Integer color = parse(hex.getText().toString());
             if (color == null) {
-                Toast.makeText(context, "#AARRGGBB または #RRGGBB の形式で入力してください", Toast.LENGTH_SHORT).show();
+                Toast.makeText(context,
+                        SettingsUi.tr(context, "#AARRGGBB または #RRGGBB の形式で入力してください",
+                                "Enter a hex color in #AARRGGBB or #RRGGBB format"),
+                        Toast.LENGTH_SHORT).show();
                 return;
             }
             setValue(color);

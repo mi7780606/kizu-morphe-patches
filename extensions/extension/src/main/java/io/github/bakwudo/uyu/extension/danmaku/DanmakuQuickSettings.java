@@ -148,9 +148,10 @@ final class DanmakuQuickSettings {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         header.setPadding(0, 0, 0, dp(d, 6));
-        header.addView(text(c, "弾幕の設定", 15, true, SettingsUi.primaryTextColor(c)),
+        boolean ja = SettingsUi.isJapanese(c);
+        header.addView(text(c, ja ? "弾幕の設定" : "Danmaku Settings", 15, true, SettingsUi.primaryTextColor(c)),
                 new LinearLayout.LayoutParams(0, -2, 1));
-        TextView reset = TwitchUi.createGhostButton(c, "リセット", SettingsUi.accentColor(c));
+        TextView reset = TwitchUi.createGhostButton(c, ja ? "リセット" : "Reset", SettingsUi.accentColor(c));
         reset.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         reset.setPadding(dp(d, 10), dp(d, 6), dp(d, 10), dp(d, 6));
         reset.setOnClickListener(v -> {
@@ -168,21 +169,21 @@ final class DanmakuQuickSettings {
         LinearLayout list = new LinearLayout(c);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setPadding(0, dp(d, 2), 0, dp(d, 4));
-        addSlider(list, d, "文字サイズ（右ほど大きい）", Settings.DANMAKU_ROWS, 25,
-                p -> 30 - p, v -> 30 - v, v -> v + "行");
-        addSlider(list, d, "速さ（右ほど速い）", Settings.DANMAKU_DURATION, 32,
+        addSlider(list, d, ja ? "文字サイズ（右ほど大きい）" : "Text size (larger right)", Settings.DANMAKU_ROWS, 25,
+                p -> 30 - p, v -> 30 - v, v -> ja ? (v + "行") : (v + " rows"));
+        addSlider(list, d, ja ? "速さ（右ほど速い）" : "Speed (faster right)", Settings.DANMAKU_DURATION, 32,
                 p -> 10000 - p * 250, v -> (10000 - v) / 250,
-                v -> String.format(Locale.US, "%.1f秒", v / 1000f));
-        addSlider(list, d, "不透明度", Settings.DANMAKU_OPACITY, 90,
+                v -> String.format(Locale.US, ja ? "%.1f秒" : "%.1fs", v / 1000f));
+        addSlider(list, d, ja ? "不透明度" : "Opacity", Settings.DANMAKU_OPACITY, 90,
                 p -> 10 + p, v -> v - 10, v -> v + "%");
-        addSlider(list, d, "表示範囲（上から）", Settings.DANMAKU_AREA, 90,
+        addSlider(list, d, ja ? "表示範囲（上から）" : "Display area (from top)", Settings.DANMAKU_AREA, 90,
                 p -> 10 + p, v -> v - 10, v -> v + "%");
-        addSlider(list, d, "同時に表示する数", Settings.DANMAKU_MAX_COMMENTS, 38,
-                p -> 10 + p * 5, v -> (v - 10) / 5, v -> v + "件");
-        addSlider(list, d, "縁取りの太さ", Settings.DANMAKU_OUTLINE_WIDTH, 30,
-                p -> p, v -> v, v -> v == 0 ? "なし" : v + "%");
-        addSlider(list, d, "長文を流さない（左端でオフ）", KizuSettings.DANMAKU_MAX_LENGTH, 40,
-                p -> p * 5, v -> v / 5, v -> v == 0 ? "制限なし" : v + "文字まで");
+        addSlider(list, d, ja ? "同時に表示する数" : "Max concurrent comments", Settings.DANMAKU_MAX_COMMENTS, 38,
+                p -> 10 + p * 5, v -> (v - 10) / 5, v -> ja ? (v + "件") : String.valueOf(v));
+        addSlider(list, d, ja ? "縁取りの太さ" : "Outline width", Settings.DANMAKU_OUTLINE_WIDTH, 30,
+                p -> p, v -> v, v -> v == 0 ? (ja ? "なし" : "None") : v + "%");
+        addSlider(list, d, ja ? "長文を流さない（左端でオフ）" : "Max comment length (0 = off)", KizuSettings.DANMAKU_MAX_LENGTH, 40,
+                p -> p * 5, v -> v / 5, v -> v == 0 ? (ja ? "制限なし" : "Unlimited") : (ja ? (v + "文字まで") : (v + " chars")));
 
         ScrollView scroll = new ScrollView(c);
         scroll.setVerticalScrollBarEnabled(false);

@@ -1,5 +1,7 @@
 # Kizu Twitch Patches
 
+**English** | [日本語](README.ja.md)
+
 Morphe-compatible patches for the **Twitch Android app**.
 
 Kizu's goal is simple: add useful Twitch enhancements, privacy/cleanup controls, and third-party emote support while keeping the patch focused on the features that are actually supported and tested.

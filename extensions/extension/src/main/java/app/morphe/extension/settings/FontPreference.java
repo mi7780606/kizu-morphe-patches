@@ -52,7 +52,9 @@ public final class FontPreference extends Preference {
             labels[i] = choices.get(i).label;
             if (choices.get(i).value.equals(current)) checked = i;
         }
-        labels[choices.size()] = "フォントファイルを読み込む（TTF / OTF）…";
+        labels[choices.size()] = SettingsUi.tr(context,
+                "フォントファイルを読み込む（TTF / OTF）…",
+                "Import font file (TTF / OTF)…");
 
         SettingsUi.dialog(context)
                 .setTitle(getTitle())
@@ -78,7 +80,9 @@ public final class FontPreference extends Preference {
             fragment.startActivityForResult(intent, REQUEST_IMPORT_FONT);
         } catch (Exception ex) {
             Utils.logError("Failed to open the file picker", ex);
-            Toast.makeText(getContext(), "ファイル選択画面を開けませんでした", Toast.LENGTH_SHORT).show();
+            Toast.makeText(getContext(),
+                    SettingsUi.tr(getContext(), "ファイル選択画面を開けませんでした", "Could not open file picker"),
+                    Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -100,14 +104,19 @@ public final class FontPreference extends Preference {
             String imported = value;
             new Handler(Looper.getMainLooper()).post(() -> {
                 if (imported == null) {
-                    Toast.makeText(context, "この端末で使用できないフォントファイルです", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(context,
+                            SettingsUi.tr(context, "この端末で使用できないフォントファイルです", "Unsupported font file"),
+                            Toast.LENGTH_SHORT).show();
                 } else {
                     if (fragment.isAdded()) {
                         setValue(imported);
                     } else {
                         setting.save(imported);
                     }
-                    Toast.makeText(context, "フォントを読み込みました: " + DanmakuFonts.label(imported), Toast.LENGTH_SHORT).show();
+                    Toast.makeText(context,
+                            SettingsUi.tr(context, "フォントを読み込みました: ", "Font imported: ")
+                                    + DanmakuFonts.label(imported),
+                            Toast.LENGTH_SHORT).show();
                 }
             });
         });

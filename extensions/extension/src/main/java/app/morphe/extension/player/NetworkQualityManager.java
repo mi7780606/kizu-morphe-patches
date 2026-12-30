@@ -66,6 +66,23 @@ public final class NetworkQualityManager {
             "音声のみ"
     };
 
+    public static final String[] PRESET_LABELS_EN = {
+            "Auto",
+            "Source (Highest)",
+            "1080p",
+            "720p",
+            "480p",
+            "360p",
+            "160p",
+            "Audio Only"
+    };
+
+    public static String[] presetLabels(Context context) {
+        return app.morphe.extension.settings.SettingsUi.isJapanese(context)
+                ? PRESET_LABELS
+                : PRESET_LABELS_EN;
+    }
+
     public enum NetworkType {
         WIFI,
         MOBILE
@@ -316,7 +333,11 @@ public final class NetworkQualityManager {
     }
 
     public static String labelForPreset(String preset) {
-        return PRESET_LABELS[indexForPreset(preset)];
+        return labelForPreset(null, preset);
+    }
+
+    public static String labelForPreset(Context context, String preset) {
+        return presetLabels(context)[indexForPreset(preset)];
     }
 
     public static int indexForPreset(String preset) {
